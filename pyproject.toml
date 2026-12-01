@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "feishu-agent-bridge"
+version = "0.3.0"
+description = "Drive coding agents (Claude Code, Codex, Cursor Agent) on your workstation from Feishu topic groups."
+requires-python = ">=3.10"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+]
+
+[project.optional-dependencies]
+dev = ["ruff==0.14.14", "build>=1.2,<2"]
+
+[project.scripts]
+feishu-bridge = "feishu_bridge.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["feishu_bridge*"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]

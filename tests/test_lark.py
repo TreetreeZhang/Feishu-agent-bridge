@@ -1,0 +1,514 @@
+"""lark-cli plumbing, detection helpers, the live progress message and Markdown splitting."""
+
+import json
+import re
+import subprocess
+import time
+import unittest
+
+from feishu_bridge.lark import (
+    MAX_EDITS_PER_MESSAGE,
+    PAUSED_NOTE,
+    LarkError,
+    ProgressReply,
+    SubprocessLark,
+    close_open_fence,
+    code_span,
+    create_topic_chat,
+    detect_bot_open_id,
+    detect_user_open_id,
+    escape_markdown,
+    format_duration,
+    mention,
+    neutralize_mentions,
+    prepare_markdown,
+    split_text,
+    tail_markdown,
+)
+
+
+def completed(stdout="", returncode=0, stderr=""):
+    return subprocess.CompletedProcess([], returncode, stdout=stdout, stderr=stderr)
+
+
+class FakeRun:
+    """subprocess.run stand-in: returns queued results and records commands."""
+
+    def __init__(self, *results):
+        self.results = list(results)
+        self.commands = []
+
+    def __call__(self, command, **kwargs):
+        self.commands.append(command)
+        result = self.results.pop(0) if self.results else completed(json.dumps({"ok": True, "data": {}}))
+        if isinstance(result, BaseException):
+            raise result
+        return result
+
+
+def ok(data):
+    return completed(json.dumps({"ok": True, "identity": "bot", "data": data}))
+
+
+def api_error(code, message="bad"):
+    return completed(json.dumps({"ok": False, "error": {"type": "api", "code": code, "message": message}}), 1)
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+class FakeMessenger:
+    def __init__(self):
+        self.replies = []
+        self.edits = []
+        self.fail_edits_with = None
+
+    def reply(self, message_id, text, idempotency_key):
+        self.replies.append((message_id, text, idempotency_key))
+        return f"om_reply{len(self.replies)}"
+
+    def edit(self, message_id, text):
+        if self.fail_edits_with is not None:
+            raise self.fail_edits_with
+        self.edits.append((message_id, text))
+
+    def add_reaction(self, message_id, emoji_type):
+        return "r"
+
+    def remove_reaction(self, message_id, reaction_id):
+        pass
+
+
+class MarkupTests(unittest.TestCase):
+    def test_mention_syntax(self):
+        self.assertEqual(mention("ou_abc"), '<at user_id="ou_abc"></at>')
+        self.assertEqual(mention(""), "")
+        self.assertEqual(mention('ou_a"><b'), '<at user_id="ou_ab"></at>')
+
+    def test_neutralize_mentions(self):
+        text = 'hi <at user_id="all"></at> and <AT user_id="ou_x">x</AT>; <attr> kept'
+        out = neutralize_mentions(text)
+        self.assertNotRegex(out, r"(?i)<at\b")
+        self.assertNotRegex(out, r"(?i)</at\b")
+        self.assertEqual(out.replace("\u200b", ""), text)
+        self.assertIn("<attr>", out)
+
+    def test_escape_and_code_span(self):
+        self.assertEqual(escape_markdown("rm *.py <x>"), r"rm \*.py \<x\>")
+        self.assertEqual(code_span("ls -la"), "`ls -la`")
+        self.assertEqual(code_span("echo `date`"), "`` echo `date` ``")
+
+    def test_prepare_markdown_turns_images_into_links_outside_code(self):
+        text = "see ![shot](https://x/a.png) and ![k](img_v3_1)\n```\n![raw](https://x)\n```"
+        self.assertEqual(
+            prepare_markdown(text), "see [shot](https://x/a.png) and ![k](img_v3_1)\n```\n![raw](https://x)\n```"
+        )
+
+    def test_format_duration(self):
+        self.assertEqual(format_duration(5), "5s")
+        self.assertEqual(format_duration(125), "2m05s")
+        self.assertEqual(format_duration(3700), "1h01m")
+
+
+class SubprocessLarkTests(unittest.TestCase):
+    def test_reply_sends_markdown_in_thread(self):
+        run = FakeRun(ok({"message_id": "om_new"}))
+        lark = SubprocessLark("lark-cli", "bot", run=run)
+        self.assertEqual(lark.reply("om_src", "## hi\n\n- a", "key-1"), "om_new")
+        command = run.commands[0]
+        self.assertEqual(command[:3], ["lark-cli", "im", "+messages-reply"])
+        self.assertIn("--markdown=## hi\n\n- a", command)
+        self.assertIn("--reply-in-thread", command)
+        self.assertEqual(command[command.index("--idempotency-key") + 1], "key-1")
+        self.assertEqual(command[-4:], ["--as", "bot", "--format", "json"])
+        self.assertNotIn("--text", " ".join(command))
+
+    def test_send_posts_markdown_to_chat(self):
+        run = FakeRun(ok({"message_id": "om_sent"}))
+        self.assertEqual(
+            SubprocessLark("lark-cli", "bot", run=run).send("oc_x", "**hi**", "welcome-" + "a" * 60), "om_sent"
+        )
+        command = run.commands[0]
+        self.assertEqual(command[:5], ["lark-cli", "im", "+messages-send", "--chat-id", "oc_x"])
+        self.assertIn("--markdown=**hi**", command)
+        self.assertLessEqual(len(command[command.index("--idempotency-key") + 1]), 50)
+
+    def test_reply_falls_back_to_plain_text_with_same_key(self):
+        run = FakeRun(api_error(230001), ok({"message_id": "om_new"}))
+        lark = SubprocessLark("lark-cli", "bot", run=run)
+        with self.assertLogs("feishu_bridge.lark", "WARNING"):
+            self.assertEqual(lark.reply("om_src", "**x**", "key-1"), "om_new")
+        self.assertIn("--text=**x**", run.commands[1])
+        self.assertEqual(run.commands[1][run.commands[1].index("--idempotency-key") + 1], "key-1")
+
+    def test_rate_limited_reply_is_retried_once_as_markdown(self):
+        sleeps = []
+        run = FakeRun(api_error(230020, "frequency limit"), ok({"message_id": "om_new"}))
+        with self.assertLogs("feishu_bridge.lark", "WARNING"):
+            self.assertEqual(
+                SubprocessLark("lark-cli", "bot", run=run, sleep=sleeps.append).reply("om", "x", "k"), "om_new"
+            )
+        self.assertEqual(run.commands[0], run.commands[1])
+        self.assertEqual(sleeps, [1.5])
+        run = FakeRun(api_error(230020), api_error(230020))
+        with self.assertLogs("feishu_bridge.lark", "WARNING"), self.assertRaises(LarkError) as caught:
+            SubprocessLark("lark-cli", "bot", run=run, sleep=sleeps.append).reply("om", "x", "k")
+        self.assertEqual(caught.exception.code, 230020)
+
+    def test_long_idempotency_key_is_shortened(self):
+        run = FakeRun(ok({"message_id": "om_new"}))
+        SubprocessLark("lark-cli", "bot", run=run).reply("om_src", "x", "final-" + "a" * 60)
+        key = run.commands[0][run.commands[0].index("--idempotency-key") + 1]
+        self.assertLessEqual(len(key), 50)
+
+    def test_edit_sends_markdown(self):
+        run = FakeRun(ok({"message_id": "om_x"}))
+        SubprocessLark("lark-cli", "bot", run=run).edit("om_x", "**bold**")
+        self.assertEqual(run.commands[0][:5], ["lark-cli", "im", "+messages-edit", "--message-id", "om_x"])
+        self.assertIn("--markdown=**bold**", run.commands[0])
+
+    def test_errors_carry_feishu_code(self):
+        run = FakeRun(api_error(230072, "The message has reached the number of times it can be edited."))
+        with self.assertRaises(LarkError) as caught:
+            SubprocessLark("lark-cli", "bot", run=run).edit("om_x", "x")
+        self.assertEqual(caught.exception.code, 230072)
+        run = FakeRun(completed("", 1, "boom 230075"))
+        with self.assertRaises(LarkError) as caught:
+            SubprocessLark("lark-cli", "bot", run=run).edit("om_x", "x")
+        self.assertEqual(caught.exception.code, 230075)
+
+    def test_missing_cli(self):
+        run = FakeRun(FileNotFoundError("lark-cli"))
+        with self.assertRaisesRegex(LarkError, "找不到 lark-cli"):
+            SubprocessLark("lark-cli", "bot", run=run).edit("om_x", "x")
+
+
+class DetectionTests(unittest.TestCase):
+    def test_detect_bot_open_id_from_raw_body(self):
+        body = {"bot": {"app_name": "B", "open_id": "ou_bot"}, "code": 0, "msg": "ok"}
+        run = FakeRun(completed(json.dumps(body) + "\n"))
+        self.assertEqual(detect_bot_open_id("lark-cli", run=run), "ou_bot")
+        self.assertEqual(
+            run.commands[0], ["lark-cli", "api", "GET", "/open-apis/bot/v3/info", "--as", "bot", "--format", "ndjson"]
+        )
+
+    def test_detect_bot_open_id_falls_back_to_json_data(self):
+        run = FakeRun(api_error(1), ok({"bot": {"open_id": "ou_bot2"}}))
+        self.assertEqual(detect_bot_open_id("lark-cli", run=run), "ou_bot2")
+
+    def test_detect_bot_open_id_failure(self):
+        run = FakeRun(ok({}), ok({}))
+        with self.assertRaisesRegex(LarkError, "bot_open_id"):
+            detect_bot_open_id("lark-cli", run=run)
+
+    def test_detect_user_open_id_from_auth_status(self):
+        status = {
+            "appId": "cli_x",
+            "identities": {"bot": {"status": "ready"}, "user": {"status": "ready", "openId": "ou_me", "userName": "x"}},
+        }
+        run = FakeRun(completed(json.dumps(status)))
+        self.assertEqual(detect_user_open_id("lark-cli", run=run), "ou_me")
+        self.assertEqual(run.commands[0], ["lark-cli", "auth", "status"])
+
+    def test_detect_user_open_id_when_not_logged_in(self):
+        run = FakeRun(completed(json.dumps({"identities": {"user": {"status": "not_logged_in"}}})))
+        with self.assertRaisesRegex(LarkError, "auth login"):
+            detect_user_open_id("lark-cli", run=run)
+
+    def test_create_topic_chat(self):
+        run = FakeRun(ok({"chat_id": "oc_new", "name": "Agent · repo"}))
+        self.assertEqual(create_topic_chat("lark-cli", "Agent · repo", "ou_me", run=run), "oc_new")
+        command = run.commands[0]
+        self.assertEqual(command[:3], ["lark-cli", "im", "+chat-create"])
+        for flag, value in (("--chat-mode", "topic"), ("--type", "private"), ("--as", "bot"), ("--users", "ou_me")):
+            self.assertEqual(command[command.index(flag) + 1], value)
+        self.assertIn("--set-bot-manager", command)
+        self.assertEqual(command[command.index("--owner") + 1], "ou_me")
+        self.assertNotIn("--dry-run", command)
+
+    def test_create_topic_chat_without_chat_id(self):
+        with self.assertRaises(LarkError):
+            create_topic_chat("lark-cli", "x", "ou_me", run=FakeRun(ok({})))
+
+
+class ProgressReplyTests(unittest.TestCase):
+    def make(self, **kwargs):
+        self.clock = FakeClock()
+        self.lark = FakeMessenger()
+        # interval=3600: the worker thread never fires during a test; _tick() is driven by hand.
+        progress = ProgressReply(self.lark, "om_src", 3600, clock=self.clock, **kwargs)
+        self.addCleanup(progress.stop.set)
+        return progress
+
+    def advance(self, seconds):
+        self.clock.now += seconds
+
+    def test_initial_status_message(self):
+        self.make(title="claude · opus")
+        message_id, text, key = self.lark.replies[0]
+        self.assertEqual((message_id, key), ("om_src", "progress-om_src"))
+        self.assertIn("**⏳ 运行中**", text)
+        self.assertIn("claude · opus", text)
+
+    def test_edits_wait_for_the_gap_and_render_markdown(self):
+        progress = self.make()
+        progress.step("Bash: pytest -q")
+        progress.text("Looking at the tests")
+        self.advance(0.5)
+        self.assertFalse(progress._tick())
+        self.advance(0.5)
+        self.assertTrue(progress._tick())
+        text = self.lark.edits[-1][1]
+        self.assertIn("1 步", text)
+        self.assertIn("- `Bash: pytest -q`", text)
+        self.assertTrue(text.endswith("Looking at the tests"))
+        self.assertIn("\n\n", text)  # blocks are separate Markdown paragraphs
+
+    def test_unchanged_content_refreshes_elapsed_time_rarely(self):
+        progress = self.make()
+        progress.step("Read: a.py")
+        self.advance(1)
+        self.assertTrue(progress._tick())
+        self.advance(14)
+        self.assertFalse(progress._tick())  # only the clock changed
+        self.advance(1)
+        self.assertTrue(progress._tick())
+        self.assertIn("16s", self.lark.edits[-1][1])
+
+    def test_status_line_is_escaped_quote(self):
+        progress = self.make()
+        progress.status("等待批准：Bash rm -rf *.o")
+        self.advance(1)
+        progress._tick()
+        self.assertIn(r"> 等待批准：Bash rm -rf \*.o", self.lark.edits[-1][1])
+        progress.status("")
+        self.advance(5)
+        progress._tick()
+        self.assertNotIn("等待批准", self.lark.edits[-1][1])
+
+    def test_steps_are_capped_with_omitted_count(self):
+        progress = self.make()
+        for index in range(12):
+            progress.step(f"Read: f{index}.py")
+        self.advance(1)
+        progress._tick()
+        text = self.lark.edits[-1][1]
+        self.assertIn("…（前 4 步已省略）", text)
+        self.assertIn("f11.py", text)
+        self.assertNotIn("f3.py", text)
+
+    def test_live_text_is_a_fence_balanced_tail(self):
+        progress = self.make()
+        progress.text("intro\n```python\n" + "x = 1\n" * 1000)  # streaming, fence still open
+        self.advance(1)
+        progress._tick()
+        text = self.lark.edits[-1][1]
+        self.assertLess(len(text), 2000)
+        self.assertIn("```python", text)
+        self.assertEqual(len(re.findall(r"^```", text, re.M)) % 2, 0)
+
+    def test_edit_budget_is_respected_and_final_edit_reserved(self):
+        progress = self.make()
+        for index in range(200):
+            progress.step(f"step {index}")
+            self.advance(30)
+            progress._tick()
+        self.assertEqual(len(self.lark.edits), MAX_EDITS_PER_MESSAGE - 1)
+        self.assertIn(PAUSED_NOTE, self.lark.edits[-1][1])
+        self.assertFalse(progress.live)
+        progress.finish("done", summary="$0.10")
+        self.assertEqual(len(self.lark.edits), MAX_EDITS_PER_MESSAGE)
+        self.assertIn("**✅ 完成**", self.lark.edits[-1][1])
+
+    def test_gaps_grow_with_each_edit(self):
+        progress = self.make()
+        times = []
+        for _ in range(600):
+            progress.step("x")
+            self.advance(1)
+            if progress._tick():
+                times.append(self.clock.now - 1000)
+        gaps = [later - earlier for earlier, later in zip(times, times[1:], strict=False)]
+        self.assertEqual(gaps, sorted(gaps))
+        self.assertGreaterEqual(gaps[-1], 120)
+
+    def test_server_refusing_edits_stops_live_updates_and_final_edit(self):
+        progress = self.make()
+        self.lark.fail_edits_with = LarkError("reached the number of times", 230072)
+        progress.step("x")
+        self.advance(1)
+        with self.assertLogs("feishu_bridge.lark", "WARNING"):
+            self.assertFalse(progress._tick())
+        self.assertFalse(progress.live)
+        self.lark.fail_edits_with = None
+        progress.finish("answer")
+        self.assertEqual(self.lark.edits, [])
+        self.assertEqual(self.lark.replies[-1][1], "answer")
+
+    def test_failed_edits_back_off_without_using_the_budget(self):
+        progress = self.make()
+        self.lark.fail_edits_with = LarkError("frequency limit", 230020)
+        progress.step("x")
+        self.advance(1)
+        with self.assertLogs("feishu_bridge.lark", "WARNING"):
+            progress._tick()
+            self.advance(1)
+            self.assertFalse(progress._tick())  # waits 2 s now
+            self.advance(1)
+            progress._tick()
+        self.assertTrue(progress.live)
+        self.assertEqual((progress.backoff, progress.edits), (4.0, 0))
+        self.lark.fail_edits_with = None
+        self.advance(4)
+        self.assertTrue(progress._tick())
+        self.assertEqual((progress.backoff, progress.edits), (2.0, 1))
+
+    def test_finish_collapses_status_and_sends_new_reply_with_mention(self):
+        progress = self.make(title="codex")
+        progress.step("Bash: make")
+        progress.text("partial")
+        self.advance(75)
+        progress.finish("All good.", outcome="done", summary="$0.42 · 12 轮", mention=mention("ou_me"))
+        final_status = self.lark.edits[-1][1]
+        self.assertTrue(final_status.startswith("**✅ 完成** · 1m15s · 1 步 · codex · $0.42 · 12 轮"))
+        self.assertIn("- `Bash: make`", final_status)
+        self.assertNotIn("partial", final_status)
+        self.assertEqual(self.lark.replies[-1], ("om_src", '<at user_id="ou_me"></at> All good.', "final-om_src-0"))
+
+    def test_mention_gets_own_paragraph_before_block_markdown(self):
+        progress = self.make()
+        progress.finish("# Title\n\nbody", mention=mention("ou_me"))
+        self.assertEqual(self.lark.replies[-1][1], '<at user_id="ou_me"></at>\n\n# Title\n\nbody')
+
+    def test_failed_and_stopped_outcomes(self):
+        progress = self.make()
+        progress.finish("处理失败：boom\n\n@我 /retry 重试", outcome="failed")
+        self.assertIn("❌ 失败", self.lark.edits[-1][1])
+        progress = self.make()
+        progress.finish("", outcome="stopped")
+        self.assertIn("⏹ 已停止", self.lark.edits[-1][1])
+        self.assertEqual(self.lark.replies[-1][1], "（代理没有返回文本结果）")
+
+    def test_long_answer_is_split_into_numbered_replies(self):
+        progress = self.make()
+        answer = "\n\n".join(f"paragraph {index} " + "word " * 200 for index in range(20))
+        progress.finish(answer, mention=mention("ou_me"))
+        finals = self.lark.replies[1:]
+        self.assertGreater(len(finals), 1)
+        self.assertEqual([key for _, _, key in finals], [f"final-om_src-{i}" for i in range(len(finals))])
+        self.assertTrue(finals[0][1].startswith('<at user_id="ou_me"></at> paragraph 0'))
+        self.assertTrue(all(len(text) <= 6000 for _, text, _ in finals))
+
+    def test_worker_edits_in_background_and_stops_on_finish(self):
+        lark = FakeMessenger()
+        start = time.monotonic()
+        # 1000x clock: the 1 s first gap passes after 1 ms of real time.
+        progress = ProgressReply(lark, "om_src", 0.01, clock=lambda: (time.monotonic() - start) * 1000)
+        progress.step("Bash: ls")
+        deadline = time.monotonic() + 5
+        while not lark.edits and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(lark.edits)
+        progress.finish("ok")
+        self.assertFalse(progress.worker.is_alive())
+        self.assertEqual(lark.replies[-1][1], "ok")
+
+    def test_agent_text_cannot_mention_but_bridge_mention_stays(self):
+        progress = self.make()
+        progress.text('live <at user_id="all"></at>')
+        self.advance(1)
+        progress._tick()
+        self.assertNotIn('<at user_id="all">', self.lark.edits[-1][1])
+        progress.finish('done <at user_id="all"></at>', mention=mention("ou_me"))
+        final = self.lark.replies[-1][1]
+        self.assertTrue(final.startswith('<at user_id="ou_me"></at> done '))
+        self.assertNotIn('<at user_id="all">', final)
+
+    def test_finish_sends_every_chunk_then_raises_once(self):
+        progress = self.make()
+        sent = []
+
+        def flaky_reply(message_id, text, key):
+            if key.endswith("-0"):
+                raise LarkError("network down", 99991400)
+            sent.append(key)
+            return "om_ok"
+
+        progress.lark.reply = flaky_reply
+        answer = "\n\n".join("word " * 300 for _ in range(6))
+        with self.assertLogs("feishu_bridge.lark", "WARNING"), self.assertRaises(LarkError) as caught:
+            progress.finish(answer)
+        self.assertIn("1/", str(caught.exception))
+        self.assertEqual(caught.exception.code, 99991400)
+        self.assertGreater(len(sent), 0)
+        self.assertTrue(all(not key.endswith("-0") for key in sent))
+        self.assertIn("**✅ 完成**", self.lark.edits[-1][1])  # status collapsed before the replies
+
+    def test_finish_is_idempotent(self):
+        progress = self.make()
+        progress.finish("a")
+        progress.finish("b")
+        self.assertEqual(len(self.lark.replies), 2)
+
+
+def fence_lines(chunk):
+    return [line for line in chunk.split("\n") if re.match(r"^ {0,3}(`{3,}|~{3,})", line)]
+
+
+class SplitTextTests(unittest.TestCase):
+    def test_short_and_empty(self):
+        self.assertEqual(split_text("", 10), [])
+        self.assertEqual(split_text("hello", 10), ["hello"])
+
+    def test_prefers_paragraph_boundaries(self):
+        text = "\n\n".join(["a" * 30, "b" * 30, "c" * 30])
+        self.assertEqual(split_text(text, 70), ["a" * 30 + "\n\n" + "b" * 30, "c" * 30])
+
+    def test_falls_back_to_lines_then_spaces_then_hard_cut(self):
+        lines = "\n".join(f"line {i:02d}" for i in range(20))
+        chunks = split_text(lines, 40)
+        self.assertTrue(all(len(chunk) <= 40 for chunk in chunks))
+        self.assertEqual("\n".join(chunks), lines)
+        words = " ".join(["word"] * 50)
+        self.assertTrue(all(len(chunk) <= 30 for chunk in split_text(words, 30)))
+        self.assertEqual(" ".join(split_text(words, 30)), words)
+        self.assertEqual(split_text("x" * 95, 40), ["x" * 40, "x" * 40, "x" * 15])
+
+    def test_code_fences_are_closed_and_reopened(self):
+        code = "\n".join(f"value_{i} = {i}" for i in range(200))
+        text = f"Intro paragraph.\n\n```python\n{code}\n```\n\nDone."
+        chunks = split_text(text, 500)
+        self.assertGreater(len(chunks), 3)
+        for index, chunk in enumerate(chunks):
+            self.assertLessEqual(len(chunk), 500)
+            fences = fence_lines(chunk)
+            self.assertEqual(len(fences) % 2, 0, chunk)
+            if 0 < index < len(chunks) - 1:
+                self.assertTrue(chunk.startswith("```python\n"), chunk[:30])
+                self.assertTrue(chunk.endswith("\n```"))
+        body = [line for chunk in chunks for line in chunk.split("\n") if line.startswith("value_")]
+        self.assertEqual(body, code.split("\n"))
+        self.assertTrue(chunks[-1].endswith("Done."))
+
+    def test_tilde_and_long_backtick_fences(self):
+        text = "~~~~text\n" + "\n".join(["```", "inner"] * 100) + "\n~~~~\nafter"
+        for chunk in split_text(text, 200):
+            self.assertTrue(chunk.startswith("~~~~text") or chunk.startswith("after"))
+            self.assertLessEqual(len(chunk), 200)
+
+    def test_tail_and_close_helpers(self):
+        self.assertEqual(close_open_fence("a\n```js\nx"), "a\n```js\nx\n```")
+        self.assertEqual(close_open_fence("a\n```\nx\n```"), "a\n```\nx\n```")
+        tail = tail_markdown("```py\n" + "\n".join(str(i) for i in range(500)) + "\n```\nend", 100)
+        self.assertTrue(tail.startswith("…\n\n```py\n"))
+        self.assertTrue(tail.endswith("```\nend"))
+        self.assertEqual(tail_markdown("short", 100), "short")
+
+
+if __name__ == "__main__":
+    unittest.main()

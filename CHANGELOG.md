@@ -1,0 +1,63 @@
+# Changelog
+
+## 0.3.0
+
+Renamed the distribution to `feishu-agent-bridge`; the `feishu-bridge` command, module, config path and
+service name are unchanged.
+
+### Added
+
+- Claude Code agent (`claude -p --output-format stream-json`): session resume, model selection, cost and
+  turn reporting. Read-only access is enforced with tool restrictions and needs no OS sandbox.
+- Built-in `claude`, `codex` and `cursor` profiles; the default is the first installed CLI.
+- Live status message: elapsed time, recent tool steps (commands, files read/changed) and the latest agent text.
+- Final answers arrive as a new Markdown reply that mentions the requester, so Feishu sends a notification.
+- `/stop`, `/status`, `/help`, `/use`, `/ok`, `/no`; control commands bypass the per-topic queue.
+  Messages queued behind a running task get a "queued" notice.
+- Optional approvals: owners' Claude runs ask in the topic before permission-requiring actions.
+- `/bind` for existing local Claude sessions (takeover without mirroring); `/status` prints the local resume command.
+- Follow local Claude Code sessions in Feishu: `/sessions` lists recent interactive sessions of the group's folder
+  (title, last activity, live state); `/follow <n|id>` opens a topic that mirrors each completed local turn
+  (prompt + final reply) and continues the same session from Feishu. `/bind claude` now mirrors too.
+- `/new <path|name> [group name]` in any connected group (owners): creates a topic group for another folder,
+  invites the requester, saves it to the config and starts routing it without a restart; `/projects` lists folders.
+- `feishu-bridge add` (creates the topic group and writes config), `install-service` (captures PATH),
+  `doctor` alias for `check` with a readable checklist.
+
+### Changed
+
+- A complete config is now just `folders`; bot open_id, owners (`lark-cli` user), default profile and
+  sandbox availability are detected. `write_senders` is now `owners` (old key still accepted).
+- No wall-clock limit by default; `idle_timeout_seconds` (3600) stops runs that stop producing output.
+- Model capacity, rate limits and dropped streams trigger one automatic retry.
+- Agent stderr noise is filtered from error messages.
+- `/model` and `/use` work before the first request of a topic.
+
+### Fixed
+
+- The event consumer restarts immediately after its periodic timeout instead of waiting up to 60 s
+  (the bot was deaf about 5% of the time).
+- A missing `lark-cli` no longer crashes the service; it logs an actionable error and retries.
+- The leading bot mention is no longer sent to the agent as part of the prompt.
+
+### Previously unreleased
+
+- Add experimental `/bind <profile> <session_id>` and `/sync on|off|status` for local
+  Codex sessions: mirror future completed turns to a topic and resume the same
+  session from topic requests, with persisted cursors, origin filtering, directory
+  checks, and best-effort busy detection. No desktop injection or Cursor watcher.
+
+- Enforce per-chat sender allowlists and original-sender-only retries.
+- Reject read-only agent execution when the internal sandbox is disabled.
+- Renew processing leases and reclaim idle topic locks.
+- Bound event and stdout queues, cancel agents during shutdown, and stop idle
+  event consumers without waiting for their normal subscription timeout.
+- Prevent two CLI service instances from sharing one database.
+- Parse slash commands only at message start after a mention prefix.
+- Validate sandbox booleans, timeout/restart values, queue size, and duplicate chats.
+- Provide safer public configuration, CI, security and contribution documentation.
+
+## 0.2.0
+
+- Split the bridge into configuration, storage, messaging, orchestration, and runners.
+- Add Codex and Cursor Agent profiles, model selection, and session handoff.

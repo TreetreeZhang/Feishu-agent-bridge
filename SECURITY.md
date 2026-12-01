@@ -1,0 +1,82 @@
+# Security policy
+
+This project runs local coding-agent CLIs on behalf of Feishu chat users. Deploy
+it as a dedicated, unprivileged Linux user with access only to intended projects.
+Agent authentication, tools, network access, and readable files are inherited
+from that user. A working directory is not an isolation boundary. Topic members
+share agent context; do not mix mutually untrusted users in one topic.
+
+## Authorization
+
+- Only bound chats and messages mentioning the bot are handled.
+- `folders[].allowed_senders`, when nonempty, restricts all bridge commands and
+  requests in that chat. An empty or omitted list allows any sender in the chat.
+- Owners (`owners`, legacy `write_senders`) get write execution and profile/model
+  administration. When `owners` is omitted, the bridge uses the user logged in to
+  `lark-cli` on the host; if that cannot be detected, nobody gets write access.
+- Everyone else admitted by the chat allowlist gets read-only execution.
+- `/stop` is allowed for owners and for the sender of the running task. `/ok` and
+  `/no` are owner-only. Retrying a pending request requires its original sender and
+  uses their current permissions. A retry is a new execution and can repeat partial
+  side effects.
+
+## Execution modes
+
+- Claude Code read-only runs keep only Read, Grep, Glob, WebFetch and WebSearch,
+  confine file tools to the bound folder (`--restricted`), ignore user MCP servers
+  and user/project settings files, and deny Bash and editing tools explicitly. This
+  is enforced by the CLI's permission system, not by an OS sandbox: anything inside
+  the folder can be read and posted to the topic by any admitted user.
+- Codex and Cursor read-only runs rely on their bubblewrap sandbox. With
+  `disable_agent_sandbox` true (or `auto` on a host where bwrap cannot create a
+  network namespace), read-only requests to these agents are refused; the bridge
+  never silently falls back to unsandboxed read-only execution.
+- Owner runs are unrestricted: Claude uses `bypassPermissions`, Codex uses
+  `workspace-write` with approvals disabled (or the bypass flag without a sandbox),
+  Cursor uses `--force`. Prompts are not a security boundary.
+- With approvals enabled, owners' Claude runs route permission prompts through a
+  local MCP server to the topic. Requests travel over a unix socket (mode 0600)
+  with a per-run random token; unanswered requests are denied after 10 minutes
+  (shorter when `idle_timeout_seconds` is shorter), and any broker failure denies
+  the request. Only owners can answer. If the approval service cannot start,
+  owners' Claude runs in approval-enabled folders fall back to read-only, never to
+  unrestricted execution. Agent output cannot @-mention anyone: mention tags in it
+  are neutralised before posting.
+
+## Stored data
+
+SQLite contains message identifiers, pending prompts, session mappings, errors,
+and handoff summaries. Approval requests are kept in memory only. Agent CLIs also keep their own session histories. Keep
+configuration, databases, backups, credentials, and service logs out of Git.
+Raw CLI errors may appear in chat replies; use only trusted chats and avoid
+putting secrets in command arguments or prompts. Protect the service user's home.
+
+## Reporting a vulnerability
+
+Do not open public issues containing credentials, private prompts, or exploit
+instructions. Use the repository host's private vulnerability reporting feature
+when enabled. Maintainers should enable it before the first public release.
+There is no guaranteed response SLA during the preview stage.
+
+## Local session takeover and experimental Codex mirroring
+
+`/sessions`, `/follow` and `/bind` require an owner. Following a Claude session posts
+every later human prompt and final reply of that session to the topic, visible to all
+members; tool output, thinking and injected content are never posted. Topic requests
+continue that session with the requester's access level. Only sessions whose recorded
+working directory matches the group's folder can be followed.
+
+
+`/bind` and `/sync` require an owner admitted by the chat allowlist.
+Binding exports future completed local turns to all members of the topic, including
+users who cannot invoke the bot. Verify audience and transcript sensitivity first.
+Only session UUIDs under the configured Codex session directory are accepted;
+metadata must match the group working directory. Logs are read, never edited.
+The watcher skips history and bridge-originated turns; it does not forward tools
+or reasoning. Treat the local service user and all processes able to write its
+rollouts as trusted. File paths, metadata and origin markers are not defenses
+against a malicious process running as the same user.
+
+A log-based busy check cannot lock the desktop client. Do not submit tasks from
+both clients concurrently. The feature continues session history using the CLI;
+it does not guarantee immediate live display or inject messages into an open GUI.

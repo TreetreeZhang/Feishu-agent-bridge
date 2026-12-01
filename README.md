@@ -1,0 +1,196 @@
+# Feishu Agent Bridge
+
+在飞书（Lark）话题群里 @机器人，把任务派给工作站上的编码 agent：**Claude Code**、**Codex** 或 **Cursor Agent**。
+运行过程实时显示在话题里，完成后 @你 推送结果，可以在同一话题里接着指挥。
+
+- 一个仓库对应一个话题群，一个话题对应一个持久 agent session。
+- 运行时状态消息实时刷新：已用时长、执行到第几步（命令、读写了哪些文件）、agent 最新的输出。
+  飞书限制每条消息最多编辑 20 次，所以刷新间隔会逐渐拉长，约一小时后暂停；之后用 `/status` 查看最新进度。
+- 完成后另发一条新回复并 @发起人，手机端会收到推送；回复按 Markdown 渲染。
+- 随时可以 `/stop` 中止、`/status` 查看进度、`/use codex` 换 agent、`/model opus` 换模型。
+- 模型繁忙或连接中断时自动重试一次；任务没有固定时长上限，只有长时间没有任何输出才会被终止。
+- 群主人可以改代码，其他成员只读；可选开启审批，让 Claude 执行命令前先在话题里征得同意。
+
+## 快速开始
+
+需要 Linux、Python 3.10+，以及已登录的 [`lark-cli`](https://github.com/larksuite/cli) 和至少一个 agent CLI
+（`claude`、`codex` 或 `cursor-agent`）。桥接器复用当前用户的 CLI 登录状态，不保存任何密钥。
+
+```bash
+python3 -m pip install .                 # 安装 feishu-bridge 命令
+feishu-bridge add ~/projects/my-repo     # 自动建话题群、拉你进群、写好配置
+feishu-bridge install-service            # 安装并启动 systemd 用户服务
+```
+
+然后在新群里发一个话题：`@机器人 帮我看看测试为什么挂了`。
+
+`add` 会用机器人身份创建私有话题群“Agent · my-repo”，把 `lark-cli` 当前登录的用户拉进群并设为主人。
+已经有群时用 `feishu-bridge add ~/projects/my-repo --chat-id oc_xxx`。
+
+**之后接入新项目不用再回终端**：在任意已接入的群（建议留一个群专门做管理）里发
+`@机器人 /new ~/projects/other-repo`，或只写项目名 `@机器人 /new other-repo`（在已接入项目的上级目录里找），
+机器人会建好话题群、拉你进群、写入配置，新群立即可用，不用重启服务。
+
+飞书应用需要机器人能力，订阅 `im.message.receive_v1`（长连接），并具备群内收发消息、编辑消息、
+添加表情的权限。应用权限和发布范围由租户管理员配置。
+
+## 在话题里使用
+
+在话题群里新建话题并 @机器人 描述任务，就会开启一个新 session；在同一话题里继续 @机器人 就是接着聊。
+同一话题内的消息按顺序处理，正在运行时发的新消息会提示“已排队”。
+
+| 指令 | 作用 |
+| --- | --- |
+| `/help` | 列出所有指令 |
+| `/status` | 当前 agent、模型、session、运行进度，以及在本机终端接着这个 session 的命令 |
+| `/stop` | 中止正在运行的任务 |
+| `/use <agent或profile>` | 切换 agent，例如 `/use codex`；已有对话时先生成交接摘要再切换 |
+| `/model <模型>` | 切换模型，例如 `/model opus`；`/model default` 还原，不带参数查看当前模型 |
+| `/retry`（或“重试”） | 重新执行最近一次失败或中断的请求（仅原发送者） |
+| `/ok`、`/no [原因]` | 批准或拒绝 agent 的操作请求（开启审批时） |
+| `/profiles` | 列出可用的 agent/profile |
+| `/sessions` | 列出本项目最近的本地 Claude 会话（仅主人） |
+| `/follow <编号或session-id>` | 新开话题跟踪一个本地会话：本地每轮同步过来，话题里可续聊（仅主人） |
+| `/bind <session-id>` | 在当前新话题里接管并跟踪本机已有的 Claude 或 Codex 会话 |
+| `/new <路径或项目名> [群名]` | 接入新项目：自动建话题群、拉你进群、写配置（仅主人） |
+| `/projects` | 列出已接入的项目（仅主人） |
+
+指令都要 @机器人。`/help`、`/status`、`/stop`、`/ok`、`/no`、`/new`、`/projects`、`/sessions`、`/follow` 会立即处理，
+不会排在正在运行的任务后面。
+
+**回到电脑前继续**：`/status` 会给出类似 `cd ~/projects/my-repo && claude --resume <id>` 的命令，
+在终端执行就能接着同一个 session 工作；反过来，用 `/sessions` + `/follow` 可以把本机会话接到话题里继续，见[在飞书跟踪本地会话](#在飞书跟踪本地会话)。
+同一 session 不要两端同时操作。
+
+## 权限
+
+| 谁 | 能做什么 |
+| --- | --- |
+| 主人（`owners`，默认是 `lark-cli` 登录的用户） | 改代码、跑命令、切换 agent 和模型 |
+| 群里其他成员 | 只读：读代码、回答问题，不能修改文件 |
+
+- Claude 的只读通过工具限制实现：只保留读文件、搜索和查网页，文件访问限定在该仓库目录内，
+  不加载用户的 MCP 服务和 Claude 设置文件；不依赖系统沙箱。
+- Codex、Cursor 的只读依赖 bubblewrap 沙箱。本机沙箱不可用时（`feishu-bridge check` 会提示），
+  其他成员不能使用这两个 agent，主人不受影响。
+- 开启审批（`"approvals": true`）后，主人的 Claude 任务在改文件、执行非只读命令等操作前，会在话题里发
+  “🔐 需要批准”，主人回复 `@机器人 /ok` 或 `/no [原因]` 即可；`ls`、`git status` 这类只读命令不用批准，
+  10 分钟没人答复自动拒绝（`idle_timeout_seconds` 更短时随之缩短）。审批服务启动失败时，主人的 Claude 任务改为只读运行，
+  `feishu-bridge check` 会提示原因。Codex、Cursor 不支持审批。
+- 群里的人共享同一个话题的 agent 上下文。不要把不互信的人放进同一个群。详见 [安全策略](SECURITY.md)。
+
+## 配置
+
+`add` 生成的配置就是全部必需内容，默认路径 `~/.config/feishu-codex-bridge/config.json`：
+
+```json
+{
+  "owners": ["ou_xxx"],
+  "folders": [
+    { "path": "~/projects/my-repo", "chat_id": "oc_xxx" }
+  ]
+}
+```
+
+机器人 open_id、主人、默认 agent、沙箱状态都会自动探测。只有需要改变默认行为时才加下面的可选项：
+
+| 键 | 默认 | 说明 |
+| --- | --- | --- |
+| `owners` | `lark-cli` 登录用户 | 主人 open_id 列表（旧名 `write_senders` 仍可用） |
+| `folders[].allowed_senders` | 空（群里所有人） | 只允许这些 open_id 使用该群的机器人 |
+| `folders[].approvals` / `approvals` | `false` | 主人的 Claude 任务执行操作前先审批 |
+| `default_profile` | 已安装的第一个：claude → codex → cursor | 新话题使用的 agent/profile |
+| `agent_profiles` | 内置 `claude`、`codex`、`cursor` | 自定义 profile，见下 |
+| `idle_timeout_seconds` | `3600` | agent 多久没有任何输出就终止；`null` 关闭 |
+| `agent_timeout_seconds` | `null` | 单次运行总时长上限 |
+| `max_concurrent_tasks` | `4` | 不同话题最多同时运行的任务数 |
+| `claude_cli` / `codex_cli` / `cursor_cli` / `lark_cli` | 命令名 | CLI 路径；systemd 下找不到时填绝对路径 |
+| `disable_agent_sandbox` | `"auto"` | 是否跳过 Codex/Cursor 的 bwrap 沙箱；`auto` 按本机探测结果决定 |
+| `bot_open_id` | 自动探测 | 机器人 open_id |
+
+自定义 profile 用来固定某个 agent 和模型组合，名字与内置 profile 相同时覆盖内置：
+
+```json
+{
+  "default_profile": "opus",
+  "agent_profiles": {
+    "opus": { "agent": "claude", "model": "opus" },
+    "gpt": { "agent": "codex", "model": "your-codex-model", "model_provider": "custom" }
+  }
+}
+```
+
+`model_provider` 仅 Codex 支持，必须已在 `~/.codex/config.toml` 中定义。
+
+## 命令行
+
+| 命令 | 作用 |
+| --- | --- |
+| `feishu-bridge add <path> [--chat-id oc_xxx] [--name 群名]` | 绑定仓库，必要时创建话题群 |
+| `feishu-bridge install-service [--no-start] [--dry-run]` | 生成并启动 systemd 用户服务，记录当前 PATH |
+| `feishu-bridge check`（或 `doctor`） | 逐项检查 CLI、机器人身份、主人、群绑定和沙箱 |
+| `feishu-bridge run` | 前台运行 |
+
+`install-service` 生成 `~/.config/systemd/user/feishu-codex-bridge.service`，把当前 shell 的 PATH 写进
+服务，解决 nvm 等路径在 systemd 下找不到 CLI 的问题。查看日志：
+`journalctl --user -u feishu-codex-bridge.service -f`。需要退出登录后继续运行时，由管理员为该用户启用 linger。
+
+## 故障排查
+
+| 现象 | 处理 |
+| --- | --- |
+| @机器人 没反应 | `feishu-bridge check`；确认群已绑定、应用已发布、机器人在群里，看服务日志 |
+| CLI 找不到或未登录 | 重新执行 `feishu-bridge install-service`，或在配置里填 CLI 绝对路径；以服务用户登录各 CLI |
+| 其他成员用 Codex 被拒绝 | 本机 bwrap 沙箱不可用；修复宿主机沙箱，或让他们 `/use claude` |
+| 模型不可用或繁忙 | 桥接器已自动重试一次；仍失败就 `/model` 换模型后 `/retry` |
+| 任务卡住 | `/stop`；超过 `idle_timeout_seconds` 没有输出会自动终止 |
+| `another bridge instance` | 同一个数据库只能运行一个服务实例，停掉重复的那个 |
+
+## 运行与数据
+
+- agent 在飞书里运行时和你在终端里运行一样，会加载你的全局和项目 `CLAUDE.md`、`AGENTS.md`，
+  里面要求每次回复都做的事（例如固定前缀、写工作日志）在飞书任务里也会照做。
+
+- SQLite（默认 `~/.local/state/feishu-codex-bridge/bridge.sqlite3`）保存话题与 session 的映射、
+  消息去重、待重试请求和交接摘要。agent 自己的会话记录由各 CLI 保存。
+- 服务停止时会中止运行中的 agent；中断的请求可由原发送者 `/retry`，不保证外部副作用只发生一次。
+- 不同 agent 不共享上下文；`/use` 通过交接摘要转移上下文，不复制或修改工作目录文件。
+
+## 在飞书跟踪本地会话
+
+在电脑上用 Claude Code 干活，离开工位后想在手机上看进展、接着指挥：
+
+1. 在项目群里 `@机器人 /sessions`，列出这个项目最近的本地 Claude 会话（标题、最近活动时间、是否开着）。
+1. `@机器人 /follow 2`（或完整 session id），机器人会在群里新开一个话题“📎 本地会话「标题」”。
+1. 之后本地每完成一轮，你的提问和 Claude 的最终回复都会同步到这个话题（不含工具输出和中间过程）。
+1. 在这个话题里 @机器人 就是接着同一个 session 继续。回到电脑前用 `/status` 给出的 `claude --resume <id>` 重新打开，
+   就能看到话题里的对话；一直开着的终端窗口不会自动刷新出这些内容。
+
+注意：
+
+- 两端请轮流使用。本地这一轮还没结束时，话题里的请求会被拒绝，等本地完成后 `/retry`。
+  打算在话题里继续时，最好先退出终端里开着的那个会话；之后回到电脑前再 `claude --resume <id>`，
+  否则终端里的会话看不到话题里的对话，下一句会从它自己的记录分叉。
+- 话题里发起的回合不会再同步回话题；只同步跟踪之后的新回合，不导入历史。
+- 同步内容对群里所有人可见，只跟踪适合这个群看的会话。
+- `/sync off` 暂停同步（话题仍可续聊），`/sync on` 从当前位置恢复，`/sync status` 查看状态。
+- Codex 会话用 `/bind codex <session-id>` 在新话题里跟踪，行为相同（实验）。
+
+## 开发
+
+见 [贡献指南](CONTRIBUTING.md)、[安全策略](SECURITY.md)、[更新日志](CHANGELOG.md)。本项目采用 [MIT 许可证](LICENSE)。
+
+```text
+feishu_bridge/
+├── cli.py            # run / check / add / install-service
+├── setup.py          # 建群、写配置、生成 systemd 服务
+├── config.py         # 配置解析、默认值和自动探测
+├── bridge.py         # 路由、指令、权限、运行状态
+├── events.py         # 事件监听、快速通道和按话题排队
+├── lark.py           # lark-cli 消息封装和实时状态消息
+├── approval.py       # 审批请求的收发
+├── mcp_permission.py # 供 Claude 调用的审批 MCP 服务
+├── store.py          # SQLite
+├── sync.py           # 本地 Claude/Codex 会话同步到话题
+└── runners/          # claude / codex / cursor 适配
+```

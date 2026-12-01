@@ -1,0 +1,26 @@
+# Reference copy of the unit that `feishu-bridge install-service` writes to
+# ~/.config/systemd/user/feishu-codex-bridge.service. Prefer that command: it fills in the
+# Python interpreter, the absolute config path and your current PATH, then (re)starts the service.
+# Manual install: copy this file there, adjust the paths, then run
+#   systemctl --user daemon-reload && systemctl --user enable --now feishu-codex-bridge.service
+[Unit]
+Description=Feishu agent bridge (Claude Code / Codex / Cursor)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# The checkout, so `python3 -m feishu_bridge` imports this code (not needed after pip install).
+WorkingDirectory=%h/feishu-codex-bridge
+ExecStart=/usr/bin/python3 -m feishu_bridge --config %h/.config/feishu-codex-bridge/config.json run
+# lark-cli and the agent CLIs usually live outside systemd's default PATH (~/.local/bin, ~/.nvm/...).
+Environment=PATH=%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=PYTHONUNBUFFERED=1
+Restart=always
+RestartSec=5
+TimeoutStopSec=45
+KillMode=control-group
+UMask=0077
+
+[Install]
+WantedBy=default.target
