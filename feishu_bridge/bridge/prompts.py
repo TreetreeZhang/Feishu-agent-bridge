@@ -1,0 +1,39 @@
+"""Prompt text the bridge sends to agents."""
+
+from __future__ import annotations
+
+from feishu_bridge.config import FolderBinding
+
+HANDOFF_PROMPT = (
+    "请为当前工作生成一份交接摘要，供另一个 agent/session 继续使用。"
+    "不要修改文件、创建文件或运行命令。只输出必要的事实：用户目标、已完成工作、"
+    "关键决定、当前状态、未完成事项、相关文件和下一步建议。"
+)
+
+
+def build_prompt(binding: FolderBinding, text: str, *, is_new: bool, access: str, origin: str = "") -> str:
+    """The prompt for one topic message: working-directory and permission preamble, then the user's text."""
+    if access == "readonly":
+        permission = "你只能读取工作目录并回答，禁止修改、创建、删除或移动任何本地文件。"
+    elif access == "ask":
+        permission = "你可以按请求修改工作目录并运行验证；需要权限的操作会先请飞书话题里的 owner 批准。"
+    else:
+        permission = "你可以按请求修改工作目录并运行验证。"
+    prefix = (
+        f"你正在处理工作目录 {binding.path}。这是一个由飞书话题驱动的编码代理 session。"
+        f"{permission}直接完成用户请求，必要时检查仓库和运行验证；回复应简洁说明完成情况（飞书支持 Markdown）。\n\n"
+        if is_new
+        else f"继续当前 session。{permission}处理下面来自飞书话题的新消息：\n\n"
+    )
+    marker = f"[feishu-bridge-origin:{origin}]\n" if origin else ""
+    return marker + prefix + text.strip()
+
+
+def takeover_prompt(previous_profile: str, summary: str) -> str:
+    """First prompt of the new session when /use migrates a topic to another profile."""
+    return (
+        f"你正在接管来自 profile {previous_profile} 的编码代理工作。"
+        "以下是旧 session 生成的交接摘要。请以它为上下文继续当前话题，"
+        "直接处理用户后续请求；不要重复介绍迁移过程。\n\n"
+        f"--- 交接摘要开始 ---\n{summary}\n--- 交接摘要结束 ---"
+    )

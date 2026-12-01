@@ -185,7 +185,7 @@ feishu_bridge/
 ├── cli.py            # run / check / add / install-service
 ├── setup.py          # 建群、写配置、生成 systemd 服务
 ├── config.py         # 配置解析、默认值和自动探测
-├── bridge.py         # 路由、指令、权限、运行状态
+├── bridge/           # 路由、指令、权限、运行状态（routing / control / topic_commands / runs 等模块）
 ├── events.py         # 事件监听、快速通道和按话题排队
 ├── lark.py           # lark-cli 消息封装和实时状态消息
 ├── approval.py       # 审批请求的收发

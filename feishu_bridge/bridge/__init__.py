@@ -1,0 +1,109 @@
+"""Route Feishu topic messages to agent sessions.
+
+`Bridge` combines the mixins of this package: routing (which messages), control (fast-path commands),
+topic_commands (queued commands), runs (agent runs), approvals (approval requests), profiles (profiles and
+access), all built on core (shared state); prompts holds the agent prompt text.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from typing import Any
+
+from feishu_bridge.bridge.approvals import ApprovalRelay
+from feishu_bridge.bridge.control import ControlCommands
+from feishu_bridge.bridge.core import BridgeCore, Incoming, RunningTask
+from feishu_bridge.bridge.profiles import Profiles
+from feishu_bridge.bridge.prompts import HANDOFF_PROMPT
+from feishu_bridge.bridge.routing import Routing
+from feishu_bridge.bridge.runs import AgentRuns
+from feishu_bridge.bridge.topic_commands import (
+    MODEL_COMMANDS,
+    PROFILE_LIST_COMMANDS,
+    USE_COMMANDS,
+    TopicCommands,
+)
+
+__all__ = ["HANDOFF_PROMPT", "Bridge", "BridgeCore", "Incoming", "RunningTask"]
+
+LOGGER = logging.getLogger(__name__)
+
+MESSAGE_STATUS = {"done": "completed", "failed": "failed", "stopped": "stopped"}
+QUEUED_NOTICE = "⏳ 已排队（前面还有 {ahead} 个），当前任务完成后自动处理；@我 `/stop` 可中止当前任务。"
+
+
+class Bridge(Routing, ControlCommands, TopicCommands, AgentRuns, ApprovalRelay, Profiles):
+    """Routes topic messages to agent sessions; the queued path lives here, everything else in the mixins.
+
+    The event dispatcher calls accepts / is_control, then handle_control (fast path) or handle_event
+    (queued per topic), plus notify_queued, queue_depth and cancel_all.
+    """
+
+    def handle_event(self, event: dict[str, Any]) -> None:
+        incoming = self._incoming(event)
+        if incoming is None:
+            return
+        if self._is_control(incoming):
+            self.handle_control(event)
+            return
+        message_id = incoming.message_id
+        if not self.store.claim_message(message_id):
+            LOGGER.info("ignoring duplicate message: %s", message_id)
+            return
+        working_reaction = ""
+        heartbeat_stop = threading.Event()
+
+        def renew_lease() -> None:
+            while not heartbeat_stop.wait(30):
+                try:
+                    self.store.renew_message(message_id)
+                except Exception:
+                    LOGGER.exception("failed to renew message lease")
+
+        heartbeat = threading.Thread(target=renew_lease, daemon=True)
+        heartbeat.start()
+        try:
+            with self._session_lock(incoming.key):
+                working_reaction = self._add_reaction(message_id, "OnIt")
+                outcome, error = self._process(incoming)
+                self._replace_reaction(message_id, working_reaction, "DONE" if outcome == "done" else "No")
+                self.store.finish_message(message_id, MESSAGE_STATUS[outcome], error)
+        except Exception as exc:  # noqa: BLE001 - the bridge must report failures to the thread
+            self._report_failure(incoming, exc, working_reaction)
+        finally:
+            heartbeat_stop.set()
+            heartbeat.join()
+
+    def _process(self, incoming: Incoming) -> tuple[str, str]:
+        """Handle one queued message under the topic lock; returns (outcome, error)."""
+        name, argument = self._command(incoming) or ("", "")
+        session = self.store.get_session(incoming.key)
+        if name in USE_COMMANDS and argument and session is not None and session.thread_id:
+            return self._migrate(incoming, session, argument)
+        if name in USE_COMMANDS:
+            text = self._use(incoming, session, argument)
+        elif name in MODEL_COMMANDS:
+            text = self._model(incoming, session, argument)
+        elif name in PROFILE_LIST_COMMANDS:
+            text = self.describe_profiles(session)
+        elif name == "/bind":
+            text = self._bind(incoming, session, argument)
+        elif name == "/sync":
+            text = self._sync_command(incoming, session, argument)
+        else:
+            return self._run_agent(incoming, session)
+        self._reply(incoming.message_id, text)
+        return "done", ""
+
+    def notify_queued(self, event: dict[str, Any], ahead: int) -> None:
+        """Tell the sender once that their message waits behind `ahead` tasks of the same topic."""
+        incoming = self._incoming(event)
+        if incoming is None or ahead <= 0:
+            return
+        if self.store.message_status(incoming.message_id) is not None:
+            return  # already processed or in progress (redelivery)
+        try:
+            self.lark.reply(incoming.message_id, QUEUED_NOTICE.format(ahead=ahead), f"queued-{incoming.message_id}")
+        except Exception:  # noqa: BLE001 - the notice is best effort
+            LOGGER.warning("failed to send queued notice for %s", incoming.message_id, exc_info=True)
