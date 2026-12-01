@@ -209,6 +209,29 @@ class ApprovalBrokerTests(BrokerTestCase):
         self.broker.resolve("topic-2", True)
         self.assertTrue(other.result()["allow"])
 
+    def test_resolve_by_request_id_answers_only_that_request(self) -> None:
+        recorder = Recorder()
+        channel = self.broker.open_channel("topic-1", recorder)
+        first = AsyncAsk(channel, "Bash", {"command": "step 1"})
+        r1 = recorder.next()
+        second = AsyncAsk(channel, "Bash", {"command": "step 2"})
+        r2 = recorder.next()
+        # A card button names its request; the newer one is answered even though r1 is older.
+        self.assertEqual(self.broker.pending_all("topic-1"), [r1, r2])
+        self.assertEqual(self.broker.pending_all("topic-2"), [])
+        self.assertEqual(self.broker.resolve("topic-1", True, request_id=r2.id), r2)
+        self.assertEqual(self.broker.pending_all("topic-1"), [r1])
+        self.assertTrue(second.result()["allow"])
+        self.assertEqual(self.broker.pending("topic-1"), r1)
+        # A stale button (already answered, unknown, or another topic's id) answers nothing.
+        self.assertIsNone(self.broker.resolve("topic-1", True, request_id=r2.id))
+        self.assertIsNone(self.broker.resolve("topic-1", True, request_id="a999"))
+        self.assertIsNone(self.broker.resolve("topic-2", True, request_id=r1.id))
+        self.assertEqual(self.broker.pending("topic-1"), r1)
+        self.assertEqual(self.broker.resolve("topic-1", False, "no", request_id=r1.id), r1)
+        self.assertEqual(first.result()["message"], f"{DENIED_BY_USER}：no")
+        self.assertIsNone(self.broker.pending("topic-1"))
+
     def test_callback_exception_does_not_break_the_broker(self) -> None:
         calls: list[ApprovalRequest] = []
 

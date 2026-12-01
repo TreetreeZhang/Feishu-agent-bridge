@@ -43,6 +43,21 @@ share agent context; do not mix mutually untrusted users in one topic.
   unrestricted execution. Agent output cannot @-mention anyone: mention tags in it
   are neutralised before posting.
 
+## Attachments and buttons
+
+- Images and files sent in a topic are downloaded as the bot into `<db>.attachments/`
+  (directories 0700, sanitised names, size limits) and kept for 7 days. A run can
+  read only its own topic's attachments plus, for owners, its outbox; read-only
+  Claude runs stay confined to the repository and those directories.
+- Only owner runs get an outbox. Files the agent puts there are posted to the topic
+  after the answer; anything placed there is visible to every member of the group.
+- Card buttons carry no authority of their own: each click is checked against the
+  clicking user's open_id with the same rules as the text commands (approve/deny:
+  owners; stop: owners or the task's sender; retry: the original sender).
+- With the "receive all group messages" scope, Feishu delivers every message of every
+  group the bot is in; the bridge acts only on replies inside topics it already
+  handles in bound chats, and still ignores messages that mention only other people.
+
 ## Stored data
 
 SQLite contains message identifiers, pending prompts, session mappings, errors,

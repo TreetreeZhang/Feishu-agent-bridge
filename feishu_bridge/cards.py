@@ -1,0 +1,410 @@
+"""Interactive cards (Card JSON 2.0): the bridge's buttons and the `card.action.trigger` callback parser.
+
+Facts this module relies on (verified 2026-12 against lark-cli 1.0.92 and open.feishu.cn docs):
+- A card goes out as `im +messages-reply --msg-type interactive --content <card JSON>` and is updated with
+  `im messages patch` (PATCH /open-apis/im/v1/messages/:id). Updates need `config.update_multi: true` before
+  and after, the bot as sender, a message younger than 14 days, at most 5 updates/s per message and 30 KB.
+  No edit-count cap is documented for card updates; the 20-edit cap (230072) belongs to text/post edits
+  (PUT /im/v1/messages/:id, 编辑消息), so a status card can stay live for the whole run.
+- A button with `behaviors: [{"type": "callback", "value": {...}}]` emits `card.action.trigger`. lark-cli
+  flattens it to `operator_id` (clicker's open_id), `message_id` (the card), `chat_id`, `event_id`,
+  `token` (delayed update: 30 min, 2 uses), `action_tag` and `action_value` (the value as a JSON string).
+  There is no root/thread id, so our values carry the topic root.
+- Card Markdown differs from post `md`: `<at id=ou_x></at>` mentions (and notifies), `<person id=...>`
+  shows a name without notifying, and Markdown special characters are escaped with HTML entities
+  (`&#42;`), not backslashes.
+- `lark-cli event consume card.action.trigger` exits 2 with `error.subtype == "failed_precondition"`
+  until the callback is enabled in the developer console (回调配置 → card.action.trigger, long connection).
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import threading
+from dataclasses import dataclass
+from typing import Any
+
+from feishu_bridge.lark import _FENCE_RE, _fence_states, _with_mention, neutralize_mentions
+
+CARD_EVENT_TYPE = "card.action.trigger"
+PAYLOAD_MARK = "fb"  # value key marking buttons of this bridge; its value is the payload version
+PAYLOAD_VERSION = 1
+ACTIONS = {"ok": "/ok", "no": "/no", "stop": "/stop", "retry": "/retry"}
+QUEUED_ACTIONS = frozenset({"retry"})  # runs an agent: same per-topic FIFO as messages
+ACTIONS_ELEMENT_ID = "fb_actions"  # element_id of the button row, so an update can drop it
+NOTE_ELEMENT_ID = "fb_note"
+
+_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_REF_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+
+
+# ---------------------------------------------------------------- payloads and parsing
+
+
+def action_value(name: str, root_id: str, ref: str = "") -> dict[str, Any]:
+    """Callback value of one of our buttons: action, topic root, optional reference (approval id, run id)."""
+    if name not in ACTIONS:
+        raise ValueError(f"unknown card action: {name}")
+    value: dict[str, Any] = {PAYLOAD_MARK: PAYLOAD_VERSION, "a": name, "t": root_id}
+    if ref:
+        value["r"] = ref
+    return value
+
+
+@dataclass(frozen=True)
+class CardAction:
+    """A click on one of the bridge's buttons. `operator_id` is NOT authorized yet; check it like a sender."""
+
+    name: str  # "ok" | "no" | "stop" | "retry"
+    chat_id: str
+    root_id: str  # topic root from the button value
+    ref: str  # approval request id / run reference; "" when absent
+    operator_id: str
+    message_id: str  # the card that was clicked
+    event_id: str
+    token: str = ""  # delayed-update token (30 min, 2 uses); unused while PATCH is enough
+    card_content: str = ""  # the clicked card as lark-cli fetched it (JSON text); "" when unavailable
+
+    @property
+    def key(self) -> str:
+        """Topic session key, same format as the bridge's `chat_id:root_id`."""
+        return f"{self.chat_id}:{self.root_id}"
+
+    @property
+    def queued(self) -> bool:
+        return self.name in QUEUED_ACTIONS
+
+    @property
+    def command(self) -> str:
+        """The equivalent text command, e.g. "/ok"."""
+        return ACTIONS[self.name]
+
+
+def _json_object(value: Any) -> dict[str, Any] | None:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str) and value.strip().startswith("{"):
+        try:
+            decoded = json.loads(value)
+        except json.JSONDecodeError:
+            return None
+        return decoded if isinstance(decoded, dict) else None
+    return None
+
+
+def _flatten(event: dict[str, Any]) -> dict[str, Any]:
+    """lark-cli's compact fields; also accepts the raw callback envelope (schema 2.0) in case it is passed through."""
+    body = event.get("event")
+    if not isinstance(body, dict):
+        return event
+    header = event.get("header") if isinstance(event.get("header"), dict) else {}
+    action = body.get("action") if isinstance(body.get("action"), dict) else {}
+    context = body.get("context") if isinstance(body.get("context"), dict) else {}
+    operator = body.get("operator") if isinstance(body.get("operator"), dict) else {}
+    return {
+        "type": header.get("event_type"),
+        "event_id": header.get("event_id"),
+        "operator_id": operator.get("open_id"),
+        "message_id": context.get("open_message_id"),
+        "chat_id": context.get("open_chat_id"),
+        "token": body.get("token"),
+        "action_tag": action.get("tag"),
+        "action_value": action.get("value"),
+        "form_value": action.get("form_value"),
+        "card_content": "",
+    }
+
+
+def parse_card_action(event: dict[str, Any]) -> CardAction | None:
+    """A CardAction for a click on one of our buttons; None for anything else (other cards, forms, junk)."""
+    event = _flatten(event)
+    if event.get("type") not in {None, CARD_EVENT_TYPE} or event.get("action_tag") not in {None, "button"}:
+        return None
+    if event.get("form_value"):
+        return None
+    value = _json_object(event.get("action_value"))
+    if value is None or value.get(PAYLOAD_MARK) != PAYLOAD_VERSION:
+        return None
+    name, root_id, ref = value.get("a"), value.get("t"), value.get("r", "")
+    if name not in ACTIONS or not isinstance(root_id, str) or not _ID_RE.match(root_id):
+        return None
+    if not isinstance(ref, str) or (ref and not _REF_RE.match(ref)):
+        return None
+    chat_id = str(event.get("chat_id") or "")
+    operator_id = str(event.get("operator_id") or "")
+    message_id = str(event.get("message_id") or "")
+    event_id = str(event.get("event_id") or "")
+    if not (chat_id.startswith("oc_") and operator_id.startswith("ou_") and message_id.startswith("om_")):
+        return None
+    if not all(_ID_RE.match(item) for item in (chat_id, operator_id, message_id)) or not event_id:
+        return None
+    content = event.get("card_content")
+    return CardAction(
+        name,
+        chat_id,
+        root_id,
+        ref,
+        operator_id,
+        message_id,
+        event_id,
+        str(event.get("token") or ""),
+        content if isinstance(content, str) else card_json(content) if isinstance(content, dict) else "",
+    )
+
+
+class CardCallbacks:
+    """Whether button clicks reach the bridge; the event consumer updates it, card senders read it.
+
+    Until the `card.action.trigger` consumer is up, the bridge keeps sending text hints instead of buttons.
+    """
+
+    def __init__(self) -> None:
+        self._ready = threading.Event()
+        self._lock = threading.Lock()
+        self.detail = "未启动"
+
+    @property
+    def available(self) -> bool:
+        return self._ready.is_set()
+
+    def mark_ready(self) -> None:
+        with self._lock:
+            self.detail = ""
+            self._ready.set()
+
+    def mark_unavailable(self, detail: str) -> None:
+        with self._lock:
+            self.detail = detail
+            self._ready.clear()
+
+
+# ---------------------------------------------------------------- card Markdown
+
+
+def card_mention(open_id: str) -> str:
+    """An @mention inside card Markdown (notifies the user)."""
+    open_id = re.sub(r"[^A-Za-z0-9_-]", "", open_id or "")
+    return f"<at id={open_id}></at>" if open_id else ""
+
+
+def card_person(open_id: str) -> str:
+    """The user's name inside card Markdown, without notifying them."""
+    open_id = re.sub(r"[^A-Za-z0-9_-]", "", open_id or "")
+    return f"<person id='{open_id}' show_avatar=false style='normal'></person>" if open_id else ""
+
+
+_CARD_SPECIAL = re.compile(r"[\\`*_~\[\]()<>|#!&-]")
+
+
+def escape_card_text(text: str) -> str:
+    """Plain text that renders literally inside card Markdown (HTML entities, one line)."""
+    return _CARD_SPECIAL.sub(lambda match: f"&#{ord(match.group(0))};", " ".join(text.split()))
+
+
+_BACKSLASH_ESCAPE = re.compile(r"\\([\\`*_~\[\]<>|#])")
+_CODE_SPAN = re.compile(r"(`+)(.+?)(?<!`)\1(?!`)")
+_ANY_IMAGE = re.compile(r"!\[([^\]]*)\]\(([^)\s]*)\)")
+
+
+def _convert_inline(text: str) -> str:
+    text = _BACKSLASH_ESCAPE.sub(lambda match: f"&#{ord(match.group(1))};", text)
+    return _ANY_IMAGE.sub(r"[\1](\2)", text)
+
+
+def card_markdown(text: str) -> str:
+    """Bridge Markdown (post `md` flavour) for a card `markdown` element.
+
+    Mentions are neutralized (the text may come from the agent), backslash escapes become HTML entities
+    and images become links (an unknown image key would make Feishu reject the whole card). Code spans
+    and fenced blocks are left alone.
+    """
+    lines = neutralize_mentions(text).split("\n")
+    states = _fence_states(lines)
+    out = []
+    for line, fence in zip(lines, states, strict=True):
+        if fence is not None or _FENCE_RE.match(line):
+            out.append(line)
+            continue
+        parts, last = [], 0
+        for match in _CODE_SPAN.finditer(line):
+            parts.append(_convert_inline(line[last : match.start()]))
+            parts.append(match.group(0))
+            last = match.end()
+        parts.append(_convert_inline(line[last:]))
+        out.append("".join(parts))
+    return "\n".join(out)
+
+
+# ---------------------------------------------------------------- elements
+
+
+def _markdown(content: str, *, size: str = "", element_id: str = "") -> dict[str, Any]:
+    element: dict[str, Any] = {"tag": "markdown", "content": content}
+    if size:
+        element["text_size"] = size
+    if element_id:
+        element["element_id"] = element_id
+    return element
+
+
+def _plain(content: str, *, lines: int = 0) -> dict[str, Any]:
+    text: dict[str, Any] = {"tag": "plain_text", "content": content}
+    if lines:
+        text["lines"] = lines
+    return {"tag": "div", "text": text}
+
+
+def _note(content: str) -> dict[str, Any]:
+    """Secondary line in small grey type; `content` is card Markdown (`<font>` cannot wrap `<person>`)."""
+    if "<person" not in content:
+        content = f"<font color='grey'>{content}</font>"
+    return _markdown(content, size="notation", element_id=NOTE_ELEMENT_ID)
+
+
+def button(label: str, value: dict[str, Any], kind: str = "default") -> dict[str, Any]:
+    return {
+        "tag": "button",
+        "text": {"tag": "plain_text", "content": label},
+        "type": kind,
+        "behaviors": [{"type": "callback", "value": value}],
+    }
+
+
+def button_row(*buttons: dict[str, Any]) -> dict[str, Any]:
+    """Buttons side by side; the row has a fixed element_id so a later update can remove it."""
+    return {
+        "tag": "column_set",
+        "element_id": ACTIONS_ELEMENT_ID,
+        "flex_mode": "none",
+        "horizontal_spacing": "8px",
+        "columns": [{"tag": "column", "width": "auto", "elements": [item]} for item in buttons],
+    }
+
+
+def card(title: str, template: str, elements: list[dict[str, Any]], *, subtitle: str = "", summary: str = "") -> dict:
+    """A shared (update_multi) Card 2.0 message that cannot be forwarded (forwarded copies would keep buttons)."""
+    config: dict[str, Any] = {"update_multi": True, "enable_forward": False, "width_mode": "default"}
+    if summary:
+        config["summary"] = {"content": " ".join(summary.split())[:100]}
+    header: dict[str, Any] = {"title": {"tag": "plain_text", "content": title}, "template": template}
+    if subtitle:
+        header["subtitle"] = {"tag": "plain_text", "content": " ".join(subtitle.split())}
+    return {"schema": "2.0", "config": config, "header": header, "body": {"elements": elements}}
+
+
+def card_json(value: dict[str, Any]) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+# ---------------------------------------------------------------- cards
+
+
+def approval_card(summary: str, *, root_id: str, request_id: str, requester: str = "", timeout: str = "") -> dict:
+    """🔐 request with 允许/拒绝 buttons; the text commands stay available for a reason or when buttons fail."""
+    intro = f"{card_mention(requester)} agent 请求执行：" if requester else "agent 请求执行："
+    expiry = f"{escape_card_text(timeout)}内未答复自动拒绝。" if timeout else ""
+    return card(
+        "🔐 需要批准",
+        "orange",
+        [
+            _markdown(intro),
+            _plain(summary or "（未知操作）", lines=6),
+            button_row(
+                button("允许", action_value("ok", root_id, request_id), "primary_filled"),
+                button("拒绝", action_value("no", root_id, request_id), "danger"),
+            ),
+            _note(f"{expiry}也可回复 @我 /ok 或 /no 加原因"),
+        ],
+        summary=f"🔐 需要批准：{summary}",
+    )
+
+
+APPROVAL_OUTCOMES = {
+    "allowed": ("✅ 已允许", "green"),
+    "denied": ("🚫 已拒绝", "red"),
+    "expired": ("⌛ 已失效", "grey"),  # timed out, run ended or service stopped
+}
+
+
+def approval_result_card(summary: str, outcome: str, *, operator: str = "", note: str = "") -> dict:
+    """The approval card after the decision: no buttons, who decided and why."""
+    title, template = APPROVAL_OUTCOMES[outcome]
+    elements = [_plain(summary or "（未知操作）", lines=6)]
+    details = []
+    if operator:
+        details.append(f"由 {card_person(operator)} 处理")
+    if note.strip():
+        details.append(f"原因：{escape_card_text(note)}")
+    if details:
+        elements.append(_note(" · ".join(details)))
+    return card(title, template, elements, summary=f"{title}：{summary}")
+
+
+STATUS_TEMPLATES = {"": "blue", "done": "green", "failed": "red", "stopped": "grey"}
+
+
+def status_card(
+    title: str, subtitle: str, body: str, *, outcome: str = "", stop_value: dict[str, Any] | None = None
+) -> dict:
+    """Live status of one run; `body` is card Markdown. A ⏹ button while running when `stop_value` is set."""
+    elements = [_markdown(body)] if body.strip() else []
+    if stop_value is not None and not outcome:
+        elements.append(button_row(button("⏹ 停止", stop_value, "danger")))
+        elements.append(_note("也可 @我 /stop"))  # still usable if clicks never arrive
+    return card(title, STATUS_TEMPLATES.get(outcome, "blue"), elements, subtitle=subtitle, summary=title)
+
+
+RESULT_TITLES = {"failed": ("❌ 处理失败", "red"), "stopped": ("⏹ 已停止", "grey"), "done": ("✅ 完成", "green")}
+
+
+def result_card(
+    outcome: str,
+    text: str,
+    *,
+    mention_id: str = "",
+    retry_value: dict[str, Any] | None = None,
+    note: str = "",
+) -> dict:
+    """A failed/stopped result that @-mentions the requester (notifies) and offers 重试.
+
+    `text` is bridge Markdown (post flavour) and is converted with card_markdown(); `note` is card Markdown.
+    """
+    title, template = RESULT_TITLES[outcome]
+    body = card_markdown(text.strip()) or title
+    if mention_id:
+        body = _with_mention(card_mention(mention_id), body)
+    elements = [_markdown(body)]
+    if retry_value is not None:
+        elements.append(button_row(button("🔁 重试", retry_value, "primary_filled")))
+        note = note or "也可回复 @我 /retry"
+    if note:
+        elements.append(_note(note))
+    return card(title, template, elements, summary=f"{title}：{' '.join(text.split())}")
+
+
+def notice_card(title: str, template: str, note: str) -> dict:
+    """A card with just a title and a note; replaces a clicked card whose original content is unknown."""
+    return card(title, template, [_note(note)] if note else [], summary=title)
+
+
+def without_buttons(card_content: Any, note: str = "") -> dict | None:
+    """The given card (dict or JSON text, e.g. a callback's `card_content`) minus our button row, plus a note.
+
+    Returns None when it is not a Card 2.0 card built here, so the caller can fall back to a fresh card.
+    """
+    value = _json_object(card_content)
+    if value is None or value.get("schema") != "2.0" or not isinstance(value.get("body"), dict):
+        return None
+    elements = value["body"].get("elements")
+    if not isinstance(elements, list):
+        return None
+    kept = [
+        item
+        for item in elements
+        if not (isinstance(item, dict) and item.get("element_id") in {ACTIONS_ELEMENT_ID, NOTE_ELEMENT_ID})
+    ]
+    if note:
+        kept.append(_note(note))
+    config = value.get("config") if isinstance(value.get("config"), dict) else {}
+    return {**value, "config": {**config, "update_multi": True}, "body": {**value["body"], "elements": kept}}

@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from feishu_bridge.attachments import Attachment, AttachmentStore, files_root
 from feishu_bridge.config import AgentProfile, BridgeConfig, FolderBinding
 from feishu_bridge.lark import MAX_MESSAGE_CHARS, LarkMessenger, ProgressReply, escape_markdown, split_text
 from feishu_bridge.runners.base import AgentRunner
@@ -21,6 +22,9 @@ if TYPE_CHECKING:
     from feishu_bridge.approval import ApprovalBroker
 
 LOGGER = logging.getLogger(__name__)
+
+# messages.status for each outcome of a queued message.
+MESSAGE_STATUS = {"done": "completed", "failed": "failed", "stopped": "stopped"}
 
 
 @dataclass(frozen=True)
@@ -35,6 +39,8 @@ class Incoming:
     sender_id: str
     text: str  # content without the leading bot mention
     owner: bool
+    # Images/files the message carries; their markers in `text` became [附件N] placeholders.
+    attachments: tuple[Attachment, ...] = ()
 
 
 @dataclass
@@ -55,6 +61,8 @@ class RunningTask:
     step_count: int = 0
     last_step: str = ""
     approval_shown: bool = False  # the status line currently shows "等待批准：…"
+    approval_cards: dict[str, tuple[str, str]] = field(default_factory=dict)  # request id -> (card id, summary)
+    user_stopped: bool = False  # stopped by /stop, so a shutdown at the same time does not continue it later
 
 
 class BridgeCore:
@@ -77,6 +85,8 @@ class BridgeCore:
         self.retry_delay_seconds: float = 20
         # Replaced by the EventDispatcher so /status can report queued messages per topic.
         self.queue_depth: Callable[[str], int] = lambda _key: 0
+        # Replaced by the EventDispatcher: queue internal work (a continuation) in a topic's FIFO. Runs inline here.
+        self.enqueue_job: Callable[[str, Callable[[], None]], None] = lambda _key, job: job()
         self.locks: dict[str, threading.Lock] = {}
         self.locks_guard = threading.Lock()
         self.lock_users: dict[str, int] = {}
@@ -92,6 +102,8 @@ class BridgeCore:
         self.session_listings: dict[str, list[str]] = {}  # chat_id -> session ids of its last /sessions
         self.listings_lock = threading.Lock()
         self.follow_lock = threading.Lock()  # one /follow at a time: ownership check, new topic, binding
+        # Inbound attachment downloads and the per-run outbox, next to the database. Replaced in tests.
+        self.attachments = AttachmentStore(files_root(config.db_path), config.lark_cli, config.identity)
 
     def binding_for(self, chat_id: str) -> FolderBinding | None:
         for binding in self.config.bindings:

@@ -8,7 +8,8 @@ from collections.abc import Callable
 from dataclasses import replace
 
 from feishu_bridge.bridge.core import BridgeCore, Incoming, RunningTask
-from feishu_bridge.bridge.prompts import build_prompt
+from feishu_bridge.bridge.prompts import RESUME_PROMPT, build_prompt
+from feishu_bridge.cards import action_value
 from feishu_bridge.commands import is_retry_text
 from feishu_bridge.config import AgentProfile
 from feishu_bridge.lark import ProgressReply, escape_markdown, mention
@@ -20,17 +21,25 @@ from feishu_bridge.runners.base import (
     RunRequest,
     TransientAgentError,
 )
-from feishu_bridge.store import Session
+from feishu_bridge.store import RunRecord, Session
 
 LOGGER = logging.getLogger(__name__)
 
 RETRY_HINT = "\n\n@我 `/retry` 重试"
+INTERRUPTED_WILL_RESUME = "服务重启，任务已中断，恢复后会自动继续。"
 DELIVERY_FAILED = "结果已生成，但发送到飞书失败：{error}。@我 `/retry` 重新执行"
 LOCAL_BUSY = "本地会话正在执行，请等待完成后 `/retry`；避免两端同时续聊"
 
 
 class AgentRuns(BridgeCore):
-    def _run_agent(self, incoming: Incoming, session: Session | None) -> tuple[str, str]:
+    def _run_agent(
+        self, incoming: Incoming, session: Session | None, resume: RunRecord | None = None
+    ) -> tuple[str, str]:
+        """Run the topic's agent on the message (or the /retry request), journaled so a restart can continue it.
+
+        `resume`: continue that interrupted run instead; its journal entry and the pending request stay the
+        original's, so /retry still replays the original request.
+        """
         key = incoming.key
         profile = self.profile_for(session)
         agent = self._agent_for(session, profile)
@@ -41,15 +50,24 @@ class AgentRuns(BridgeCore):
                 f"沙箱已关闭，{agent} 无法保证只读运行。"
                 "请让 owner 发起，或由 owner `/use claude` 切换到 Claude（支持只读）。"
             )
-        if is_retry_text(incoming.text):
+        run_id = incoming.message_id
+        if resume is not None:
+            run_id, original = resume.run_id, resume.prompt
+            request_text = RESUME_PROMPT.format(prompt=original)
+        elif is_retry_text(incoming.text):
             pending = self.store.get_pending_request(key)
             if pending is None:
                 raise ValueError("当前话题没有可重试的原始请求")
             if pending.sender_id != incoming.sender_id:
                 raise PermissionError("只有原请求发送者可以重试；其他用户请重新发送请求")
-            request_text = pending.prompt
+            request_text = original = pending.prompt
         else:
-            request_text = incoming.text
+            request_text = original = incoming.text
+            if incoming.attachments:
+                # The saved request names the downloaded files, so /retry and a resume keep them (kept 7 days).
+                request_text = original = self.attachments.receive(
+                    key, incoming.message_id, incoming.text, incoming.attachments
+                )
             self.store.save_pending_request(key, request_text, incoming.sender_id)
         model_override = session.model_override if session is not None else ""
         model = model_override or profile.model
@@ -59,6 +77,15 @@ class AgentRuns(BridgeCore):
         syncing = bool(link and link["enabled"])
         if syncing and self.mirror.local_busy(link, self.claude_agents):
             raise RuntimeError(LOCAL_BUSY)
+        self.store.begin_run(
+            run_id,
+            session_key=key,
+            chat_id=incoming.chat_id,
+            root_id=incoming.root_id,
+            sender_id=incoming.sender_id,
+            prompt=original,
+            thread_id=known_thread[0],
+        )
 
         def save(thread_id: str) -> None:
             self.store.save_session(
@@ -69,10 +96,14 @@ class AgentRuns(BridgeCore):
             if thread_id and thread_id != known_thread[0]:
                 known_thread[0] = thread_id
                 save(thread_id)
+                self.store.set_run_thread(run_id, thread_id)
 
         def body(task: RunningTask) -> AgentResult:
             channel = self._open_approvals(incoming, task) if access == "ask" else None
             hooks = self._hooks(task, on_session)
+            # Runs that may write get an outbox whose files are sent to the topic after the answer.
+            outbox = self.attachments.open_outbox(run_id) if access != "readonly" else None
+            extra_dirs = self.attachments.run_dirs(key, outbox)  # this topic's attachments + the outbox
 
             def make_request() -> RunRequest:
                 thread_id = known_thread[0]
@@ -84,6 +115,7 @@ class AgentRuns(BridgeCore):
                         is_new=not thread_id,
                         access=access,
                         origin=incoming.message_id if syncing else "",
+                        outbox=outbox,
                     ),
                     thread_id=thread_id,
                     access=access,
@@ -91,6 +123,7 @@ class AgentRuns(BridgeCore):
                     model_provider=profile.model_provider,
                     approval=channel,
                     cancel=task.cancel,
+                    extra_dirs=extra_dirs,
                 )
 
             try:
@@ -98,6 +131,7 @@ class AgentRuns(BridgeCore):
             finally:
                 if channel is not None and self.approvals is not None:
                     self.approvals.close_channel(channel)
+                    self._expire_approval_cards(task)
                 if syncing:
                     # Bridge-originated turns already have a progress/final reply in this topic.
                     # Advance the watcher past them to prevent echoing them back.
@@ -105,13 +139,30 @@ class AgentRuns(BridgeCore):
             save(result.thread_id or known_thread[0])
             return result
 
-        return self._run_with_progress(
-            incoming,
-            self._title(profile, model),
-            body,
-            retry_hint=True,
-            on_delivered=lambda: self.store.clear_pending_request(key),
-        )
+        interrupted = False
+
+        def on_interrupted() -> bool:
+            nonlocal interrupted
+            interrupted = True
+            return self.store.mark_interrupted(run_id)
+
+        def on_delivered() -> None:
+            self.store.clear_pending_request(key)
+            if access != "readonly":
+                self._send_outbox(incoming.message_id, run_id)
+
+        try:
+            return self._run_with_progress(
+                incoming,
+                self._title(profile, model),
+                body,
+                retry_hint=True,
+                on_delivered=on_delivered,
+                on_interrupted=on_interrupted,
+            )
+        finally:
+            if not interrupted:  # answered, failed or /stop: a restart must not run it again
+                self.store.end_run(run_id)
 
     def _run_with_retry(
         self,
@@ -145,14 +196,20 @@ class AgentRuns(BridgeCore):
         *,
         retry_hint: bool,
         on_delivered: Callable[[], None] | None = None,
+        on_interrupted: Callable[[], bool] | None = None,
     ) -> tuple[str, str]:
         """Run `body` with a live status message, registered for /status and /stop; returns (outcome, error).
 
         `on_delivered` runs once the answer reached Feishu (e.g. to drop the pending /retry request).
+        `on_interrupted` runs when a service shutdown (not /stop) ended the run; True means a restart will
+        continue it, and the notice says so instead of offering /retry.
         """
         cancel = threading.Event()
+        # While button clicks reach the bridge, the status message is a card with ⏹ (and is never edit-capped).
+        buttons = self._buttons_on()
+        stop = {"stop_action": action_value("stop", incoming.root_id, incoming.message_id)} if buttons else {}
         progress = self.progress_factory(
-            self.lark, incoming.message_id, self.config.stream_update_interval_seconds, title=title
+            self.lark, incoming.message_id, self.config.stream_update_interval_seconds, title=title, **stop
         )
         task = RunningTask(incoming.key, incoming.message_id, incoming.sender_id, title, cancel, progress)
         with self.running_lock:
@@ -164,15 +221,26 @@ class AgentRuns(BridgeCore):
             try:
                 result = body(task)
             except Exception as exc:  # noqa: BLE001 - every failure is reported in the topic
-                hint = retry_hint and self.store.get_pending_request(incoming.key) is not None
-                if cancel.is_set() or isinstance(exc, AgentCancelled):
+                retry = retry_hint and self.store.get_pending_request(incoming.key) is not None
+                # With buttons the notice is a card with 🔁 重试 instead of the typed hint.
+                retry_action = action_value("retry", incoming.root_id) if retry and buttons else None
+                hint = RETRY_HINT if retry and retry_action is None else ""
+                # systemd stops the agent together with the bridge, so a shutdown can also surface as a failure.
+                shutdown = self.shutting_down.is_set() and not task.user_stopped
+                if cancel.is_set() or isinstance(exc, AgentCancelled) or shutdown:
                     LOGGER.info("task %s stopped: %s", incoming.message_id, exc)
-                    reason = "服务重启，任务已中止。" if self.shutting_down.is_set() else "已停止。"
-                    self._finish_quietly(progress, reason + (RETRY_HINT if hint else ""), "stopped", notify)
+                    if not shutdown:
+                        reason = "已停止。" + hint
+                    elif on_interrupted is not None and on_interrupted():
+                        reason = INTERRUPTED_WILL_RESUME
+                    else:
+                        reason = "服务重启，任务已中止。" + hint
+                    offer = retry_action if reason != INTERRUPTED_WILL_RESUME else None
+                    self._finish_quietly(progress, reason, "stopped", notify, offer)
                     return "stopped", str(exc) or "stopped"
                 LOGGER.warning("task %s failed: %s", incoming.message_id, exc, exc_info=True)
-                text = f"处理失败：{escape_markdown(str(exc))}" + (RETRY_HINT if hint else "")
-                self._finish_quietly(progress, text, "failed", notify)
+                text = f"处理失败：{escape_markdown(str(exc))}" + hint
+                self._finish_quietly(progress, text, "failed", notify, retry_action)
                 return "failed", str(exc)
             try:
                 progress.finish(result.text, outcome="done", summary=self._summary(result), mention=notify)
@@ -200,12 +268,26 @@ class AgentRuns(BridgeCore):
                     del self.running[incoming.key]
 
     @staticmethod
-    def _finish_quietly(progress: ProgressReply, text: str, outcome: str, notify: str) -> None:
+    def _finish_quietly(
+        progress: ProgressReply, text: str, outcome: str, notify: str, retry_action: dict | None = None
+    ) -> None:
         """Finish a failed/stopped run; a delivery error must not hide the original outcome."""
         try:
-            progress.finish(text, outcome=outcome, mention=notify)
+            if retry_action is not None:  # the notice becomes a card with 🔁 重试
+                progress.finish(text, outcome=outcome, mention=notify, retry_action=retry_action)
+            else:
+                progress.finish(text, outcome=outcome, mention=notify)
         except Exception:  # noqa: BLE001
             LOGGER.warning("could not deliver the %s notice", outcome, exc_info=True)
+
+    def _send_outbox(self, reply_to: str, run_id: str) -> None:
+        """After the answer: send the files the agent left in the run's outbox; one notice for any left out."""
+        try:
+            notice = self.attachments.deliver(run_id, reply_to)
+            if notice:
+                self.lark.reply(reply_to, notice, f"outbox-{run_id}")
+        except Exception:  # noqa: BLE001 - the answer is already delivered
+            LOGGER.warning("sending the outbox of %s failed", run_id, exc_info=True)
 
     def _hooks(
         self, task: RunningTask, on_session: Callable[[str], None] | None = None, *, text: bool = True

@@ -53,6 +53,10 @@ class RunRequest:
     model_provider: str = ""  # codex only
     approval: ApprovalChannel | None = None  # required when access == "ask" for claude
     cancel: threading.Event | None = None  # per-run stop signal (/stop); raises AgentCancelled
+    # Directories outside `folder` the agent may use this run (inbound attachments, the outbox): Claude and
+    # Cursor get --add-dir (Claude's --restricted readonly confines file tools to them plus the folder);
+    # Codex gets --add-dir only under workspace-write, since its sandboxes already read the whole disk.
+    extra_dirs: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)

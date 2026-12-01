@@ -1,4 +1,4 @@
-"""SQLite registry for idempotency and Feishu-topic-to-agent-session mappings."""
+"""SQLite registry for idempotency, Feishu-topic-to-agent-session mappings and the journal of agent runs."""
 
 from __future__ import annotations
 
@@ -6,11 +6,23 @@ import json
 import sqlite3
 import threading
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 # Message statuses that are never processed again when Feishu redelivers the event.
 FINAL_STATUSES = ("completed", "stopped")
+
+# A run interrupted by a restart is continued automatically at most this many times,
+MAX_RESUMES = 1
+# and only when the bridge is back within this many seconds of the interruption.
+RESUME_WINDOW_SECONDS = 6 * 3600
+
+# Store.claim_resume reasons for not continuing a run ("" means claimed).
+RESUME_GONE = "gone"  # not in the journal (ended, or claimed already)
+RESUME_FINISHED = "finished"  # its message completed or failed after all
+RESUME_EXPIRED = "expired"  # interrupted longer ago than the window
+RESUME_EXHAUSTED = "exhausted"  # already continued MAX_RESUMES times
+RESUME_SUPERSEDED = "superseded"  # the topic's pending request is no longer this run's (answered, or a newer one)
 
 
 @dataclass(frozen=True)
@@ -32,6 +44,28 @@ class PendingRequest:
     session_key: str
     prompt: str
     sender_id: str
+
+
+@dataclass(frozen=True)
+class RunRecord:
+    """An agent run in the run journal: written when the run starts, deleted when it ends.
+
+    A row that outlives its process is an interrupted run. `interrupted`: the shutdown path recorded it and told
+    the topic it would continue. `running` / `resuming`: the process died without a shutdown (power loss, SIGKILL,
+    OOM), so nothing was said in the topic.
+    """
+
+    run_id: str  # the Feishu message that started the run; its continuation keeps the id
+    session_key: str
+    chat_id: str
+    root_id: str
+    sender_id: str
+    prompt: str  # the user's request as received (for /retry: the replayed request), not the agent prompt
+    thread_id: str  # agent session id, "" until a new session reports one
+    state: str  # running | interrupted | resuming
+    started_at: float
+    updated_at: float  # last heartbeat (renew_message), the interruption, or the resume claim
+    resumes: int  # automatic continuations so far
 
 
 class Store:
@@ -89,6 +123,19 @@ class Store:
                     sender_id TEXT NOT NULL DEFAULT '',
                     saved_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS agent_runs (
+                    run_id TEXT PRIMARY KEY,
+                    session_key TEXT NOT NULL,
+                    chat_id TEXT NOT NULL,
+                    root_id TEXT NOT NULL,
+                    sender_id TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    thread_id TEXT NOT NULL DEFAULT '',
+                    state TEXT NOT NULL,
+                    started_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    resumes INTEGER NOT NULL DEFAULT 0
+                );
                 """
             )
             self._add_missing_columns("sessions", ("profile", "agent", "model_override"))
@@ -126,10 +173,15 @@ class Store:
             return True
 
     def renew_message(self, message_id: str) -> None:
+        """Extend the processing lease; also the heartbeat that dates a run the process dies in."""
+        now = time.time()
         with self.lock, self.db:
             self.db.execute(
                 "UPDATE messages SET updated_at = ? WHERE message_id = ? AND status = 'processing'",
-                (time.time(), message_id),
+                (now, message_id),
+            )
+            self.db.execute(
+                "UPDATE agent_runs SET updated_at = ? WHERE run_id = ? AND state = 'running'", (now, message_id)
             )
 
     def finish_message(self, message_id: str, status: str, error: str = "") -> None:
@@ -218,6 +270,147 @@ class Store:
     def clear_pending_request(self, session_key: str) -> None:
         with self.lock, self.db:
             self.db.execute("DELETE FROM pending_requests WHERE session_key = ?", (session_key,))
+
+    # ------------------------------------------------------------ run journal
+
+    def begin_run(
+        self,
+        run_id: str,
+        *,
+        session_key: str,
+        chat_id: str,
+        root_id: str,
+        sender_id: str,
+        prompt: str,
+        thread_id: str = "",
+    ) -> None:
+        """Journal an agent run as it starts. A continuation re-begins its original run: the request, start time
+        and resume count are kept."""
+        now = time.time()
+        with self.lock, self.db:
+            self.db.execute(
+                """
+                INSERT INTO agent_runs(
+                    run_id, session_key, chat_id, root_id, sender_id, prompt, thread_id,
+                    state, started_at, updated_at, resumes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, 0)
+                ON CONFLICT(run_id) DO UPDATE SET
+                    state='running',
+                    thread_id=COALESCE(NULLIF(excluded.thread_id, ''), agent_runs.thread_id),
+                    updated_at=excluded.updated_at
+                """,
+                (run_id, session_key, chat_id, root_id, sender_id, prompt, thread_id, now, now),
+            )
+
+    def set_run_thread(self, run_id: str, thread_id: str) -> None:
+        with self.lock, self.db:
+            self.db.execute("UPDATE agent_runs SET thread_id = ? WHERE run_id = ?", (thread_id, run_id))
+
+    def end_run(self, run_id: str) -> None:
+        """The run ended (answered, failed, or stopped by a user): a restart must not continue it."""
+        with self.lock, self.db:
+            self.db.execute("DELETE FROM agent_runs WHERE run_id = ?", (run_id,))
+
+    def mark_interrupted(self, run_id: str) -> bool:
+        """The shutdown path stopped this run. True: a restart continues it (within RESUME_WINDOW_SECONDS);
+        False: it was continued before (or is not journaled) and is dropped, so tell the topic to /retry."""
+        with self.lock, self.db:
+            row = self.db.execute("SELECT resumes FROM agent_runs WHERE run_id = ?", (run_id,)).fetchone()
+            if row is None:
+                return False
+            if row["resumes"] >= MAX_RESUMES:
+                self.db.execute("DELETE FROM agent_runs WHERE run_id = ?", (run_id,))
+                return False
+            self.db.execute(
+                "UPDATE agent_runs SET state = 'interrupted', updated_at = ? WHERE run_id = ?", (time.time(), run_id)
+            )
+            return True
+
+    def unfinished_runs(self) -> list[RunRecord]:
+        """Every journaled run, oldest first. At startup (the instance lock is held) these are all runs of a
+        previous process that did not end."""
+        with self.lock:
+            rows = self.db.execute("SELECT * FROM agent_runs ORDER BY started_at, run_id").fetchall()
+        return [self._run_record(row) for row in rows]
+
+    def claim_resume(
+        self, run_id: str, *, max_age: float = RESUME_WINDOW_SECONDS, now: float | None = None
+    ) -> tuple[RunRecord | None, str]:
+        """Atomically decide whether an unfinished run of a previous process is continued now.
+
+        Returns (record, reason). Reason "" means claimed: the record comes back with state `resuming` and the
+        resume counted, so neither a crash nor another restart can continue it twice. Any other reason (RESUME_*)
+        deletes the run from the journal. Either way its message becomes final if it was still `processing`
+        (the process died), so a redelivered event cannot start the request again.
+        """
+        now = time.time() if now is None else now
+        with self.lock, self.db:
+            row = self.db.execute("SELECT * FROM agent_runs WHERE run_id = ?", (run_id,)).fetchone()
+            if row is None:
+                return None, RESUME_GONE
+            record = self._run_record(row)
+            reason = self._resume_blocker(record, now, max_age)
+            self.db.execute(
+                "UPDATE messages SET status = 'stopped', updated_at = ?, error = ? "
+                "WHERE message_id = ? AND status = 'processing'",
+                (now, "interrupted: the bridge restarted", run_id),
+            )
+            if reason:
+                self.db.execute("DELETE FROM agent_runs WHERE run_id = ?", (run_id,))
+                return record, reason
+            self.db.execute(
+                "UPDATE agent_runs SET state = 'resuming', resumes = resumes + 1, updated_at = ? WHERE run_id = ?",
+                (now, run_id),
+            )
+            return replace(record, state="resuming", resumes=record.resumes + 1, updated_at=now), ""
+
+    def release_resume(self, run_id: str) -> None:
+        """Undo a claim that never started the run (e.g. Feishu unreachable right after boot): the next
+        restart may continue it."""
+        with self.lock, self.db:
+            self.db.execute(
+                "UPDATE agent_runs SET state = 'interrupted', resumes = MAX(resumes - 1, 0) "
+                "WHERE run_id = ? AND state = 'resuming'",
+                (run_id,),
+            )
+
+    def _resume_blocker(self, record: RunRecord, now: float, max_age: float) -> str:
+        status = self.db.execute("SELECT status FROM messages WHERE message_id = ?", (record.run_id,)).fetchone()
+        if status is not None and status["status"] in ("completed", "failed"):
+            return RESUME_FINISHED
+        if now - record.updated_at > max_age:
+            return RESUME_EXPIRED
+        if record.resumes >= MAX_RESUMES:
+            return RESUME_EXHAUSTED
+        pending = self.db.execute(
+            "SELECT prompt, sender_id, saved_at FROM pending_requests WHERE session_key = ?", (record.session_key,)
+        ).fetchone()
+        # The run saved (or replayed) the topic's pending request before it began; anything else means the
+        # answer was delivered (cleared) or a newer request replaced it.
+        if (
+            pending is None
+            or pending["prompt"] != record.prompt
+            or pending["sender_id"] != record.sender_id
+            or pending["saved_at"] > record.started_at
+        ):
+            return RESUME_SUPERSEDED
+        return ""
+
+    @staticmethod
+    def _run_record(row: sqlite3.Row) -> RunRecord:
+        return RunRecord(
+            run_id=row["run_id"],
+            session_key=row["session_key"],
+            chat_id=row["chat_id"],
+            root_id=row["root_id"],
+            sender_id=row["sender_id"],
+            prompt=row["prompt"],
+            thread_id=row["thread_id"],
+            state=row["state"],
+            started_at=row["started_at"],
+            updated_at=row["updated_at"],
+            resumes=row["resumes"],
+        )
 
     def record_migration(self, session: Session, handoff_summary: str) -> None:
         with self.lock, self.db:

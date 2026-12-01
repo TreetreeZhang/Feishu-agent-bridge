@@ -24,8 +24,9 @@ class ApprovalRelay(BridgeCore):
         def on_request(request: ApprovalRequest) -> None:  # runs on a broker thread
             label = code_span(request.summary or request.tool_name)
             text = f"{mention(incoming.sender_id)} 🔐 需要批准：{label}\n\n@我 `/ok` 允许，`/no` 拒绝"
-            try:
-                self.lark.reply(incoming.message_id, text, f"approval-{incoming.message_id}-{nonce}-{request.id}")
+            key = f"approval-{incoming.message_id}-{nonce}-{request.id}"
+            try:  # a card with 允许/拒绝 while button clicks can reach the bridge (buttons.py)
+                self._post_approval(incoming, task, request, text, key)
             except Exception:  # noqa: BLE001 - the status line still shows the request
                 LOGGER.warning("failed to post approval request for %s", incoming.message_id, exc_info=True)
             self._sync_approval_status(task)

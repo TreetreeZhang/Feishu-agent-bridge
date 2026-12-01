@@ -1,0 +1,390 @@
+"""Card buttons wired into the bridge (允许/拒绝, ⏹, 🔁 重试) and messages without @ in active topics."""
+
+import json
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+try:
+    from test_bridge import (
+        BASE_EVENT,
+        FakeBroker,
+        FakeLark,
+        FakeRunner,
+        make_bridge,
+        make_config,
+        make_runners,
+        message,
+        run_in_thread,
+    )
+except ModuleNotFoundError:  # run as tests.test_cards_bridge from the repository root
+    from tests.test_bridge import (
+        BASE_EVENT,
+        FakeBroker,
+        FakeLark,
+        FakeRunner,
+        make_bridge,
+        make_config,
+        make_runners,
+        message,
+        run_in_thread,
+    )
+
+from feishu_bridge.cards import CardCallbacks, action_value, card_json, parse_card_action
+from feishu_bridge.config import FolderBinding
+from feishu_bridge.runners.base import AgentCancelled
+
+
+class CardLark(FakeLark):
+    """FakeLark that can also send and update cards."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.cards = []  # (reply_to, card, key, message_id)
+        self.updates = []  # (message_id, card)
+
+    def reply_card(self, message_id, card, idempotency_key):
+        card_id = f"om_card{len(self.cards) + 1}"
+        self._record(self.cards, (message_id, card, idempotency_key, card_id))
+        return card_id
+
+    def update_card(self, message_id, card):
+        self._record(self.updates, (message_id, card))
+
+    def wait_for_card(self, title, count=1, timeout=3):
+        def match():
+            return len(self.find_cards(title)) >= count
+
+        with self.changed:
+            if not self.changed.wait_for(match, timeout):
+                raise AssertionError(f"no card {title!r}; cards: {[c[1]['header'] for c in self.cards]}")
+        return self.find_cards(title)[-1]
+
+    def find_cards(self, title):
+        return [item for item in self.cards if item[1]["header"]["title"]["content"] == title]
+
+    def updated(self, card_id):
+        return [card for message_id, card in self.updates if message_id == card_id]
+
+
+class CardBroker(FakeBroker):
+    """FakeBroker with the real broker's resolve-by-id and pending_all."""
+
+    def pending_all(self, key):
+        with self.lock:
+            return [item[0] for item in self.queue.get(key, [])]
+
+    def resolve(self, key, allow, note="", request_id=""):
+        with self.lock:
+            items = self.queue.get(key)
+            if not items:
+                return None
+            index = next((i for i, item in enumerate(items) if item[0].id == request_id), -1) if request_id else 0
+            if index < 0:
+                return None
+            request, event, box = items.pop(index)
+        box.append((allow, note))
+        event.set()
+        return request
+
+
+def buttons(node):
+    """Callback values of the card's buttons, in display order."""
+    if isinstance(node, dict):
+        if node.get("tag") == "button":
+            return [node["behaviors"][0]["value"]]
+        return [value for item in node.values() for value in buttons(item)]
+    if isinstance(node, list):
+        return [value for item in node for value in buttons(item)]
+    return []
+
+
+def text_of(card):
+    return json.dumps(card, ensure_ascii=False)
+
+
+def click(value, card_id, operator="ou_user", event_id="ev_1", card=None):
+    """A parsed click on our button `value` of card `card_id` (lark-cli event shape)."""
+    event = {
+        "type": "card.action.trigger",
+        "event_id": event_id,
+        "operator_id": operator,
+        "message_id": card_id,
+        "chat_id": "oc_chat",
+        "token": "c-token",
+        "action_tag": "button",
+        "action_value": json.dumps(value),
+        "form_value": "",
+        "card_content": card_json(card) if card else "",
+    }
+    action = parse_card_action(event)
+    assert action is not None, event
+    return action
+
+
+class CardBridgeTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.folder = Path(temp.name)
+
+    def make(self, config=None, runners=None, approvals=None, buttons_on=True):
+        bridge, runners, _ = make_bridge(config or make_config(self.folder), runners, approvals)
+        lark = CardLark()
+        bridge.lark = lark
+        bridge.card_callbacks = CardCallbacks()
+        if buttons_on:
+            bridge.card_callbacks.mark_ready()
+        return bridge, runners, lark
+
+
+class StopAndRetryButtonTests(CardBridgeTestCase):
+    def test_status_card_stop_button_stops_the_run_and_offers_retry(self) -> None:
+        started = threading.Event()
+
+        def block(request, hooks):
+            started.set()
+            if request.cancel.wait(3):
+                raise AgentCancelled("cancelled")
+
+        runner = FakeRunner("codex", [block])
+        config = make_config(self.folder, write_senders=frozenset({"ou_owner"}))
+        bridge, _, lark = self.make(config, make_runners(codex=runner))
+        worker = run_in_thread(bridge.handle_event, message("om_root", "长任务", sender_id="ou_user"))
+        self.assertTrue(started.wait(3))
+        reply_to, status, key, status_id = lark.wait_for_card("⏳ 运行中")
+        self.assertEqual((reply_to, key), ("om_root", "progress-om_root"))
+        stop = action_value("stop", "om_root", "om_root")
+        self.assertEqual(buttons(status), [stop])
+        self.assertIn("/stop", text_of(status))  # typed fallback stays visible
+
+        # A ⏹ of an older run, and a member who neither owns the bridge nor started the run, change nothing.
+        bridge.handle_card_action(click(action_value("stop", "om_root", "om_old"), status_id, event_id="ev_old"))
+        bridge.handle_card_action(click(stop, status_id, operator="ou_other", event_id="ev_other"))
+        self.assertIn("只有 owner 或任务发起人", lark.replies[-1][1])
+        self.assertEqual(lark.replies[-1][0], status_id)  # answered in the topic, under the card
+        self.assertFalse(runner.requests[0].cancel.is_set())
+
+        bridge.handle_card_action(click(stop, status_id, event_id="ev_stop"))  # the run's sender
+        worker.join(3)
+        self.assertFalse(worker.is_alive())
+        final = lark.updated(status_id)[-1]
+        self.assertEqual(final["header"]["title"]["content"], "⏹ 已停止")
+        self.assertEqual(buttons(final), [])
+        # The stopped notice is a card that @-mentions the sender and offers 🔁 重试 instead of a typed hint.
+        _, notice, notice_key, _ = lark.wait_for_card("⏹ 已停止")
+        self.assertEqual(notice_key, "final-om_root-0")
+        self.assertEqual(buttons(notice), [action_value("retry", "om_root")])
+        self.assertIn("<at id=ou_user></at> 已停止。", text_of(notice))
+        self.assertFalse([text for text in lark.texts() if "/retry" in text])
+
+    def test_retry_button_reruns_the_request_for_its_sender_only(self) -> None:
+        runner = FakeRunner("codex", [RuntimeError("boom")])
+        bridge, _, lark = self.make(runners=make_runners(codex=runner))
+        bridge.handle_event(message("om_root", "构建项目"))
+        _, failed, _, failed_id = lark.wait_for_card("❌ 处理失败")
+        retry = action_value("retry", "om_root")
+        self.assertEqual(buttons(failed), [retry])
+        self.assertIn("处理失败：boom", text_of(failed))
+
+        bridge.handle_card_action(click(retry, failed_id, operator="ou_other", event_id="ev_1", card=failed))
+        self.assertIn("只有原请求发送者可以重试", lark.replies[-1][1])
+        self.assertEqual(len(runner.requests), 1)
+        self.assertEqual(lark.updated(failed_id), [])
+
+        bridge.handle_card_action(click(retry, failed_id, event_id="ev_2", card=failed))
+        self.assertEqual(len(runner.requests), 2)
+        self.assertIn("构建项目", runner.requests[1].prompt)
+        retired = lark.updated(failed_id)[0]
+        self.assertEqual(buttons(retired), [])
+        self.assertIn("已重试", text_of(retired))
+        self.assertIn("处理失败：boom", text_of(retired))  # the card keeps its content
+        self.assertEqual(lark.replies[-1][0], failed_id)  # the answer goes to the thread via the card
+        self.assertIsNone(bridge.store.get_pending_request("oc_chat:om_root"))
+
+        bridge.handle_card_action(click(retry, failed_id, event_id="ev_2", card=failed))  # redelivered
+        self.assertEqual(len(runner.requests), 2)
+        bridge.handle_card_action(click(retry, failed_id, event_id="ev_3"))  # nothing left to retry
+        self.assertEqual(len(runner.requests), 2)
+        self.assertIn("已重试或已完成", text_of(lark.updated(failed_id)[-1]))
+
+    def test_buttons_off_keeps_markdown_and_typed_hints(self) -> None:
+        runner = FakeRunner("codex", [RuntimeError("boom")])
+        bridge, _, lark = self.make(runners=make_runners(codex=runner), buttons_on=False)
+        bridge.handle_event(message("om_root", "构建项目"))
+        self.assertEqual(lark.cards, [])
+        self.assertIn("@我 `/retry` 重试", lark.replies[-1][1])
+
+    def test_clicks_from_unbound_chats_or_blocked_users_are_ignored(self) -> None:
+        folder = self.folder
+        config = make_config(folder, bindings=(FolderBinding(folder, "oc_chat", frozenset({"ou_user"})),))
+        bridge, runners, lark = self.make(config)
+        bridge.store.save_pending_request("oc_chat:om_root", "构建", "ou_user")
+        bridge.handle_card_action(click(action_value("retry", "om_root"), "om_card", operator="ou_blocked"))
+        other = click(action_value("retry", "om_root"), "om_card", event_id="ev_x")
+        bridge.handle_card_action(other.__class__(**{**other.__dict__, "chat_id": "oc_unbound"}))
+        self.assertEqual((lark.replies, lark.updates, runners["codex"].requests), ([], [], []))
+
+
+class ApprovalButtonTests(CardBridgeTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.broker = CardBroker()
+        self.decisions = []
+
+    def asking(self, timeout=5):
+        def needs_approval(request, hooks):
+            self.decisions.append(self.broker.ask(request.approval, "Bash: rm -rf build", timeout=timeout))
+
+        return needs_approval
+
+    def make_claude(self, *script):
+        runner = FakeRunner("claude", list(script))
+        config = make_config(self.folder, default_profile="claude", approvals=True)
+        return self.make(config, make_runners(claude=runner), self.broker)
+
+    def test_allow_and_deny_buttons(self) -> None:
+        bridge, _, lark = self.make_claude(self.asking(), self.asking())
+        worker = run_in_thread(bridge.handle_event, message("om_root", "清理构建目录"))
+        _, ask, key, ask_id = lark.wait_for_card("🔐 需要批准")
+        request_id = self.broker.pending("oc_chat:om_root").id
+        self.assertRegex(key, rf"^approval-om_root-[0-9a-f]{{8}}-{request_id}$")
+        self.assertEqual(
+            buttons(ask), [action_value("ok", "om_root", request_id), action_value("no", "om_root", request_id)]
+        )
+        self.assertIn("Bash: rm -rf build", text_of(ask))
+        self.assertIn("<at id=ou_user></at>", text_of(ask))
+        self.assertFalse([text for text in lark.texts() if "需要批准" in text])  # no duplicate Markdown
+
+        bridge.handle_card_action(click(buttons(ask)[0], ask_id, operator="ou_other", event_id="ev_1"))
+        self.assertIn("只有 owner", lark.replies[-1][1])
+        self.assertEqual(self.decisions, [])
+        bridge.handle_card_action(click(buttons(ask)[0], ask_id, event_id="ev_2"))
+        worker.join(3)
+        self.assertEqual(self.decisions, [(True, "")])
+        allowed = lark.updated(ask_id)[0]
+        self.assertEqual(allowed["header"]["title"]["content"], "✅ 已允许")
+        self.assertEqual(buttons(allowed), [])
+        self.assertIn("person id='ou_user'", text_of(allowed))
+        self.assertFalse([text for text in lark.texts() if "已允许" in text])  # the card is the feedback
+
+        # A second click on the answered card only retires it again; nothing is resolved twice.
+        bridge.handle_card_action(click(buttons(ask)[1], ask_id, event_id="ev_3", card=ask))
+        self.assertEqual(self.decisions, [(True, "")])
+        self.assertIn("请求已结束", text_of(lark.updated(ask_id)[-1]))
+
+        # Typed /no still works and updates the card too.
+        worker = run_in_thread(bridge.handle_event, message("om_next", "再清理一次", root_id="om_root"))
+        _, _, _, second_id = lark.wait_for_card("🔐 需要批准", count=2)
+        bridge.handle_event(message("om_no", "/no 太危险", root_id="om_root"))
+        worker.join(3)
+        self.assertEqual(self.decisions[-1], (False, "太危险"))
+        self.assertIn("🚫 已拒绝：`Bash: rm -rf build`（太危险）", lark.texts())
+        denied = lark.updated(second_id)[-1]
+        self.assertEqual(denied["header"]["title"]["content"], "🚫 已拒绝")
+        self.assertIn("太危险", text_of(denied))
+
+    def test_button_answers_its_own_request(self) -> None:
+        results = {}
+
+        def two_requests(request, hooks):
+            threads = []
+            for count, summary in enumerate(("Bash: one", "Bash: two"), 1):
+                ask = lambda summary=summary: results.update({summary: self.broker.ask(request.approval, summary)})  # noqa: E731
+                threads.append(threading.Thread(target=ask))
+                threads[-1].start()
+                lark.wait_for_card("🔐 需要批准", count=count)
+            for thread in threads:
+                thread.join(3)
+
+        bridge, _, lark = self.make_claude(two_requests)
+        worker = run_in_thread(bridge.handle_event, message("om_root", "两个操作"))
+        lark.wait_for_card("🔐 需要批准", count=2)
+        (_, one, _, one_id), (_, two, _, two_id) = lark.find_cards("🔐 需要批准")
+        self.assertIn("Bash: one", text_of(one))
+        bridge.handle_card_action(click(buttons(two)[0], two_id, event_id="ev_two"))  # the newer request first
+        self.assertEqual(self.broker.pending("oc_chat:om_root").summary, "Bash: one")
+        bridge.handle_card_action(click(buttons(one)[1], one_id, event_id="ev_one"))
+        worker.join(3)
+        self.assertEqual(results, {"Bash: two": (True, ""), "Bash: one": (False, "")})
+        self.assertEqual(lark.updated(two_id)[-1]["header"]["title"]["content"], "✅ 已允许")
+        self.assertEqual(lark.updated(one_id)[-1]["header"]["title"]["content"], "🚫 已拒绝")
+
+    def test_open_cards_expire_when_the_run_ends(self) -> None:
+        bridge, _, lark = self.make_claude(self.asking(timeout=0.05))
+        bridge.handle_event(message("om_root", "清理"))
+        self.assertEqual(self.decisions, [(False, "timeout")])
+        _, _, _, ask_id = lark.find_cards("🔐 需要批准")[0]
+        expired = lark.updated(ask_id)[-1]
+        self.assertEqual(expired["header"]["title"]["content"], "⌛ 已失效")
+        self.assertEqual(buttons(expired), [])
+
+    def test_card_send_failure_falls_back_to_markdown(self) -> None:
+        bridge, _, lark = self.make_claude(self.asking())
+
+        def broken(message_id, card, key):
+            raise RuntimeError("card rejected")
+
+        lark.reply_card = broken
+        worker = run_in_thread(bridge.handle_event, message("om_root", "清理"))
+        lark.wait_for_reply("需要批准")
+        bridge.handle_event(message("om_ok", "/ok", root_id="om_root"))
+        worker.join(3)
+        self.assertEqual(self.decisions, [(True, "")])
+        self.assertEqual(lark.updates, [])
+
+
+class NoMentionTests(CardBridgeTestCase):
+    def plain(self, message_id, content, **extra):
+        """A message without any @ (needs the receive-all-group-messages scope)."""
+        event = {**message(message_id, content, **extra)}
+        event.pop("mentions")
+        return event
+
+    def test_reply_in_active_topic_needs_no_mention(self) -> None:
+        bridge, runners, lark = self.make(buttons_on=False)
+        self.assertFalse(bridge.accepts(self.plain("om_new", "新话题不@")))  # new topics still need @bot
+        self.assertFalse(bridge.accepts(self.plain("om_r0", "还没开始", root_id="om_root")))
+        bridge.handle_event(message("om_root", "第一条"))
+        follow_up = self.plain("om_r1", "接着改一下", root_id="om_root")
+        self.assertTrue(bridge.accepts(follow_up))
+        bridge.handle_event(follow_up)
+        self.assertEqual(len(runners["codex"].requests), 2)
+        self.assertIn("接着改一下", runners["codex"].requests[1].prompt)
+        self.assertTrue(bridge.is_control(self.plain("om_r2", "/stop", root_id="om_root")))
+
+    def test_messages_for_other_people_and_bots_are_ignored(self) -> None:
+        bridge, _, _ = self.make(buttons_on=False)
+        bridge.store.save_pending_request("oc_chat:om_root", "原始请求", "ou_user")  # failed before a session
+        self.assertTrue(bridge.accepts(self.plain("om_ok", "再试试", root_id="om_root")))
+        others = [
+            {**self.plain("om_1", "@张三 看下", root_id="om_root"), "mentions": [{"id": "ou_zhang", "name": "张三"}]},
+            self.plain("om_2", "@所有人 下班了", root_id="om_root"),
+            self.plain("om_3", "@_all 注意", root_id="om_root"),
+            {**self.plain("om_4", "我是机器人", root_id="om_root"), "sender_type": "bot"},
+            self.plain("om_5", "别的群", root_id="om_root", chat_id="oc_other"),
+        ]
+        for event in others:
+            with self.subTest(event=event["message_id"]):
+                self.assertFalse(bridge.accepts(event))
+
+    def test_allowed_senders_still_apply(self) -> None:
+        folder = self.folder
+        config = make_config(folder, bindings=(FolderBinding(folder, "oc_chat", frozenset({"ou_user"})),))
+        bridge, _, _ = self.make(config, buttons_on=False)
+        bridge.store.save_pending_request("oc_chat:om_root", "原始请求", "ou_user")
+        self.assertTrue(bridge.accepts(self.plain("om_1", "继续", root_id="om_root")))
+        self.assertFalse(bridge.accepts(self.plain("om_2", "继续", root_id="om_root", sender_id="ou_stranger")))
+
+    def test_unmentioned_chatter_is_not_logged_at_info(self) -> None:
+        bridge, _, _ = self.make(buttons_on=False)
+        with self.assertNoLogs("feishu_bridge.bridge.routing", "INFO"):
+            bridge.accepts(self.plain("om_1", "闲聊", chat_id="oc_unbound"))
+            bridge.accepts(self.plain("om_2", "闲聊", root_id="om_root"))
+        with self.assertLogs("feishu_bridge.bridge.routing", "INFO"):
+            bridge.accepts({**BASE_EVENT, "message_id": "om_3", "content": "x", "chat_id": "oc_unbound"})
+
+
+if __name__ == "__main__":
+    unittest.main()

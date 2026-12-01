@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from feishu_bridge.attachments import parse_content
 from feishu_bridge.bridge.control import CONTROL_COMMANDS
 from feishu_bridge.bridge.core import BridgeCore, Incoming
 from feishu_bridge.commands import parse_command, strip_mention
@@ -30,6 +31,17 @@ class Routing(BridgeCore):
     def bot_mentioned(self, event: dict[str, Any]) -> bool:
         return bool(self._bot_mentions(event))
 
+    def _in_active_topic(self, event: dict[str, Any], content: str) -> bool:
+        """A message without @bot is for the bridge only as a reply in a topic it already works in.
+
+        A new topic still needs @bot, and a message that @-mentions someone (or everyone) but not the bot
+        is meant for them.
+        """
+        if not event.get("root_id") or event.get("mentions") or "@_all" in content or "@所有人" in content:
+            return False
+        key, _ = self.session_key(event)
+        return self.store.get_session(key) is not None or self.store.get_pending_request(key) is not None
+
     @staticmethod
     def session_key(event: dict[str, Any]) -> tuple[str, str]:
         chat_id = str(event.get("chat_id", ""))
@@ -42,9 +54,9 @@ class Routing(BridgeCore):
         if event.get("sender_type") == "bot":
             return None
         bot_mentions = self._bot_mentions(event)
-        if not bot_mentions:
-            LOGGER.debug("ignoring message without a mention of the bridge bot")
-            return None
+        # Without an @ only replies in an active topic count (needs the receive-all-group-messages scope),
+        # and those arrive for every group the bot is in, so their rejections are logged at DEBUG.
+        log = LOGGER.info if bot_mentions else LOGGER.debug
         message_id = str(event.get("message_id") or event.get("id") or "")
         chat_id = str(event.get("chat_id") or "")
         sender_id = str(event.get("sender_id") or "")
@@ -54,10 +66,13 @@ class Routing(BridgeCore):
             return None
         binding = self.binding_for(chat_id)
         if binding is None:
-            LOGGER.info("ignoring message from unbound chat: %s", chat_id)
+            log("ignoring message from unbound chat: %s", chat_id)
             return None
         if not sender_id or (binding.allowed_senders and sender_id not in binding.allowed_senders):
-            LOGGER.info("ignoring unauthorized sender in chat %s", chat_id)
+            log("ignoring unauthorized sender in chat %s", chat_id)
+            return None
+        if not bot_mentions and not self._in_active_topic(event, content):
+            LOGGER.debug("ignoring message without a mention of the bridge bot")
             return None
         tokens = []
         for item in bot_mentions:
@@ -66,6 +81,8 @@ class Routing(BridgeCore):
             if item.get("name"):
                 tokens.append(f"@{item['name']}")
         key, root_id = self.session_key(event)
+        # Image/file markers ("[Image: img_x]" is non-empty content) become [附件N] placeholders.
+        text, attachments = parse_content(str(event.get("message_type") or ""), content)
         return Incoming(
             binding=binding,
             message_id=message_id,
@@ -73,14 +90,16 @@ class Routing(BridgeCore):
             root_id=root_id,
             key=key,
             sender_id=sender_id,
-            text=strip_mention(content, tokens),
+            # Without a bot mention there is nothing to strip; a literal leading "@param" stays text.
+            text=strip_mention(text, tokens) if bot_mentions else text.strip(),
             owner=sender_id in self.config.write_senders,
+            attachments=attachments,
         )
 
     @staticmethod
     def _command(incoming: Incoming) -> tuple[str, str] | None:
         if not incoming.text:
-            return "/help", ""
+            return None if incoming.attachments else ("/help", "")  # attachments alone are a request
         return parse_command(incoming.text)
 
     def _is_control(self, incoming: Incoming) -> bool:

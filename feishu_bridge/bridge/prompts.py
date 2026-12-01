@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
+from feishu_bridge.attachments import outbox_prompt
 from feishu_bridge.config import FolderBinding
 
 HANDOFF_PROMPT = (
@@ -10,15 +13,34 @@ HANDOFF_PROMPT = (
     "关键决定、当前状态、未完成事项、相关文件和下一步建议。"
 )
 
+# The request text of a run continued after a restart; build_prompt adds the usual preamble.
+RESUME_PROMPT = (
+    "（上一轮执行被服务重启打断，可能已完成一部分。请先检查当前状态，不要重复已完成的步骤，"
+    "然后继续完成这条请求。）\n\n{prompt}"
+)
 
-def build_prompt(binding: FolderBinding, text: str, *, is_new: bool, access: str, origin: str = "") -> str:
-    """The prompt for one topic message: working-directory and permission preamble, then the user's text."""
+
+def build_prompt(
+    binding: FolderBinding,
+    text: str,
+    *,
+    is_new: bool,
+    access: str,
+    origin: str = "",
+    outbox: Path | None = None,
+) -> str:
+    """The prompt for one topic message: working-directory and permission preamble, then the user's text.
+
+    `outbox` (runs that may write) is where the agent leaves files to send back to the topic.
+    """
     if access == "readonly":
         permission = "你只能读取工作目录并回答，禁止修改、创建、删除或移动任何本地文件。"
     elif access == "ask":
         permission = "你可以按请求修改工作目录并运行验证；需要权限的操作会先请飞书话题里的 owner 批准。"
     else:
         permission = "你可以按请求修改工作目录并运行验证。"
+    if outbox is not None:
+        permission += outbox_prompt(outbox)
     prefix = (
         f"你正在处理工作目录 {binding.path}。这是一个由飞书话题驱动的编码代理 session。"
         f"{permission}直接完成用户请求，必要时检查仓库和运行验证；回复应简洁说明完成情况（飞书支持 Markdown）。\n\n"

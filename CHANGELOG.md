@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.4.0
+
+### Added
+
+- Images and files: attachments sent in a topic (images, files, audio/video, images inside rich text) are downloaded
+  and handed to the agent, also for read-only Claude runs; files an owner's agent puts in its outbox are posted back
+  as image/file replies after the answer (needs the `im:resource` scope). `/retry` and auto-resume reuse the files.
+- Interrupted runs continue automatically: a run cut off by a redeploy, crash, reboot or power loss resumes once in the
+  same session after the bridge is back (within 6 hours), under a "▶️ 继续上次被中断的任务" notice.
+- Card buttons: approval requests get 允许/拒绝, the live status message becomes a card with ⏹ 停止 (card updates are
+  not limited to 20 edits, so live progress no longer pauses after an hour), failed or stopped results get 🔁 重试.
+  Needs the `card.action.trigger` callback; until then everything falls back to Markdown and text commands.
+- No @ needed inside topics the bridge already works in (needs the receive-all-group-messages scope); new topics still
+  need @bot, and messages that mention only other people are ignored.
+
+### Changed
+
+- `feishu_bridge/bridge.py` is now the `feishu_bridge.bridge` package (routing, control, topic commands, runs,
+  approvals, profiles, prompts, buttons, resume).
+- Approval requests can be resolved by id (card buttons) as well as oldest-first (`/ok`, `/no`).
+
 ## 0.3.0
 
 Renamed the distribution to `feishu-agent-bridge`; the `feishu-bridge` command, module, config path and

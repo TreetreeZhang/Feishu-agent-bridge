@@ -75,6 +75,9 @@ class SubprocessCursor:
         args = [self.cli, "--print", "--output-format", "stream-json", "--workspace", str(request.folder), "--trust"]
         if self.disable_sandbox:
             args.extend(["--sandbox", "disabled"])
+        for directory in request.extra_dirs:
+            # Extra workspace roots (attachments, outbox); read-only runs stay in --mode ask.
+            args.extend(["--add-dir", str(directory)])
         if request.model:
             args.extend(["--model", request.model])
         if request.thread_id:

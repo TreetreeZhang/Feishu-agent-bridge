@@ -6,6 +6,7 @@ import subprocess
 import time
 import unittest
 
+from feishu_bridge.cards import action_value
 from feishu_bridge.lark import (
     MAX_EDITS_PER_MESSAGE,
     PAUSED_NOTE,
@@ -22,6 +23,7 @@ from feishu_bridge.lark import (
     mention,
     neutralize_mentions,
     prepare_markdown,
+    reply_card_or_text,
     split_text,
     tail_markdown,
 )
@@ -82,6 +84,46 @@ class FakeMessenger:
 
     def remove_reaction(self, message_id, reaction_id):
         pass
+
+
+class FakeCardMessenger(FakeMessenger):
+    """A messenger with card support; card failures are switchable like edit failures."""
+
+    def __init__(self):
+        super().__init__()
+        self.cards = []  # (message_id, card, idempotency_key)
+        self.card_updates = []  # (message_id, card)
+        self.fail_cards_with = None
+        self.fail_updates_with = None
+
+    def reply_card(self, message_id, card, idempotency_key):
+        if self.fail_cards_with is not None:
+            raise self.fail_cards_with
+        self.cards.append((message_id, card, idempotency_key))
+        return f"om_card{len(self.cards)}"
+
+    def update_card(self, message_id, card):
+        if self.fail_updates_with is not None:
+            raise self.fail_updates_with
+        self.card_updates.append((message_id, card))
+
+
+def card_buttons(card):
+    found = []
+    stack = [card]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            if node.get("tag") == "button":
+                found.append(node["behaviors"][0]["value"])
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    return found
+
+
+def card_text(card):
+    return json.dumps(card, ensure_ascii=False)
 
 
 class MarkupTests(unittest.TestCase):
@@ -454,6 +496,211 @@ class ProgressReplyTests(unittest.TestCase):
         progress.finish("a")
         progress.finish("b")
         self.assertEqual(len(self.lark.replies), 2)
+
+
+class CardLarkTests(unittest.TestCase):
+    CARD = {
+        "schema": "2.0",
+        "config": {"update_multi": True},
+        "body": {"elements": [{"tag": "markdown", "content": "hi"}]},
+    }
+
+    def test_reply_card_sends_interactive_json_in_thread(self):
+        run = FakeRun(ok({"message_id": "om_card"}))
+        self.assertEqual(
+            SubprocessLark("lark-cli", "bot", run=run).reply_card("om_src", self.CARD, "k" * 60), "om_card"
+        )
+        command = run.commands[0]
+        self.assertEqual(command[:5], ["lark-cli", "im", "+messages-reply", "--message-id", "om_src"])
+        self.assertIn("--reply-in-thread", command)
+        self.assertEqual(command[command.index("--msg-type") + 1], "interactive")
+        self.assertLessEqual(len(command[command.index("--idempotency-key") + 1]), 50)
+        content = [arg for arg in command if arg.startswith("--content=")]
+        self.assertEqual(json.loads(content[0].removeprefix("--content=")), self.CARD)
+        self.assertEqual(command[-4:], ["--as", "bot", "--format", "json"])
+
+    def test_reply_card_retries_rate_limit_once_and_raises_other_errors(self):
+        sleeps = []
+        run = FakeRun(api_error(230020), ok({"message_id": "om_card"}))
+        lark = SubprocessLark("lark-cli", "bot", run=run, sleep=sleeps.append)
+        with self.assertLogs("feishu_bridge.lark", "WARNING"):
+            self.assertEqual(lark.reply_card("om_src", self.CARD, "k"), "om_card")
+        self.assertEqual((run.commands[0], sleeps), (run.commands[1], [1.5]))
+        run = FakeRun(api_error(230099, "Failed to create card content"))
+        with self.assertRaises(LarkError) as caught:
+            SubprocessLark("lark-cli", "bot", run=run).reply_card("om_src", self.CARD, "k")
+        self.assertEqual(caught.exception.code, 230099)
+        self.assertEqual(len(run.commands), 1)  # no plain-text retry inside reply_card
+
+    def test_update_card_patches_the_message(self):
+        run = FakeRun(ok({}))
+        SubprocessLark("lark-cli", "bot", run=run).update_card("om_card", self.CARD)
+        command = run.commands[0]
+        self.assertEqual(command[:5], ["lark-cli", "im", "messages", "patch", "--message-id"])
+        self.assertEqual(command[5], "om_card")
+        data = json.loads([arg for arg in command if arg.startswith("--data=")][0].removeprefix("--data="))
+        self.assertEqual(json.loads(data["content"]), self.CARD)
+
+    def test_reply_card_or_text(self):
+        lark = FakeCardMessenger()
+        self.assertEqual(reply_card_or_text(lark, "om_src", self.CARD, "text", "k1"), ("om_card1", True))
+        lark.fail_cards_with = LarkError("bad card", 230099)
+        with self.assertLogs("feishu_bridge.lark", "WARNING"):
+            self.assertEqual(reply_card_or_text(lark, "om_src", self.CARD, "text", "k2"), ("om_reply1", False))
+        self.assertEqual(lark.replies[-1], ("om_src", "text", "k2"))  # same idempotency key
+        plain = FakeMessenger()
+        self.assertEqual(reply_card_or_text(plain, "om_src", self.CARD, "text", "k3"), ("om_reply1", False))
+        self.assertEqual(reply_card_or_text(lark, "om_src", None, "text", "k4")[1], False)
+        lark.fail_cards_with = LarkError("找不到 lark-cli：lark-cli")
+        with self.assertRaises(LarkError):
+            reply_card_or_text(lark, "om_src", self.CARD, "text", "k5")
+
+
+class CardProgressReplyTests(unittest.TestCase):
+    STOP = action_value("stop", "om_root", "om_src")
+
+    def make(self, lark=None, **kwargs):
+        self.clock = FakeClock()
+        self.lark = lark or FakeCardMessenger()
+        progress = ProgressReply(self.lark, "om_src", 3600, clock=self.clock, stop_action=self.STOP, **kwargs)
+        self.addCleanup(progress.stop.set)
+        return progress
+
+    def advance(self, seconds):
+        self.clock.now += seconds
+
+    def test_status_is_a_card_with_stop_button(self):
+        progress = self.make(title="claude · opus")
+        self.assertTrue(progress.card)
+        message_id, card, key = self.lark.cards[0]
+        self.assertEqual((message_id, key, progress.message_id), ("om_src", "progress-om_src", "om_card1"))
+        self.assertEqual(card["header"]["title"]["content"], "⏳ 运行中")
+        self.assertIn("claude · opus", card["header"]["subtitle"]["content"])
+        self.assertEqual(card_buttons(card), [self.STOP])
+        self.assertFalse(self.lark.replies)
+
+    def test_card_updates_never_pause(self):
+        progress = self.make()
+        for index in range(200):
+            progress.step(f"step {index}")
+            self.advance(30)
+            progress._tick()
+        self.assertEqual(len(self.lark.card_updates), 200)  # far past the 20-edit cap of text messages
+        self.assertTrue(progress.live)
+        self.assertFalse(self.lark.edits)
+        last = card_text(self.lark.card_updates[-1][1])
+        self.assertIn("200 步", last)
+        self.assertNotIn("暂停", last)
+        self.assertEqual(progress._gap(), ProgressReply.CARD_EDIT_GAPS[-1])
+
+    def test_card_body_escapes_status_and_neutralizes_agent_mentions(self):
+        progress = self.make()
+        progress.status("等待批准：Bash rm -rf *.o")
+        progress.step("Bash: ls")
+        progress.text("live <at id=all></at> \\*x")
+        self.advance(1)
+        self.assertTrue(progress._tick())
+        body = self.lark.card_updates[-1][1]["body"]["elements"][0]["content"]
+        self.assertIn("> 等待批准：Bash rm &#45;rf &#42;.o", body)
+        self.assertIn("- `Bash: ls`", body)
+        self.assertNotRegex(body, r"(?i)<at\b")
+
+    def test_mark_stopping_removes_the_button(self):
+        progress = self.make()
+        progress.mark_stopping()
+        self.advance(1)
+        self.assertTrue(progress._tick())
+        card = self.lark.card_updates[-1][1]
+        self.assertEqual(card_buttons(card), [])
+        self.assertIn("正在停止", card_text(card))
+
+    def test_finish_collapses_card_and_sends_markdown_answer(self):
+        progress = self.make(title="codex")
+        progress.step("Bash: make")
+        progress.text("partial")
+        self.advance(75)
+        progress.finish("All good.", outcome="done", summary="$0.42", mention=mention("ou_me"))
+        final = self.lark.card_updates[-1][1]
+        self.assertEqual(final["header"]["title"]["content"], "✅ 完成")
+        self.assertEqual(final["header"]["template"], "green")
+        self.assertEqual(final["header"]["subtitle"]["content"], "1m15s · 1 步 · codex · $0.42")
+        self.assertEqual(card_buttons(final), [])
+        self.assertNotIn("partial", card_text(final))
+        self.assertEqual(self.lark.replies[-1], ("om_src", '<at user_id="ou_me"></at> All good.', "final-om_src-0"))
+
+    def test_failed_result_is_a_card_with_retry(self):
+        retry = action_value("retry", "om_root")
+        progress = self.make()
+        progress.finish(r"处理失败：boom \*", outcome="failed", mention=mention("ou_me"), retry_action=retry)
+        _, card, key = self.lark.cards[-1]
+        self.assertEqual(key, "final-om_src-0")
+        self.assertEqual(card["header"]["title"]["content"], "❌ 处理失败")
+        self.assertEqual(card_buttons(card), [retry])
+        self.assertIn("<at id=ou_me></at> 处理失败：boom &#42;", card_text(card))
+        self.assertFalse(self.lark.replies)
+
+    def test_retry_card_falls_back_to_markdown(self):
+        retry = action_value("retry", "om_root")
+        progress = self.make()
+        self.lark.fail_cards_with = LarkError("bad card", 230099)
+        with self.assertLogs("feishu_bridge.lark", "WARNING"):
+            progress.finish("处理失败：boom", outcome="failed", mention=mention("ou_me"), retry_action=retry)
+        self.assertEqual(
+            self.lark.replies[-1], ("om_src", '<at user_id="ou_me"></at> 处理失败：boom', "final-om_src-0")
+        )
+        # Not for successful answers, and text messengers ignore retry_action.
+        progress = self.make()
+        progress.finish("answer", outcome="done", retry_action=retry)
+        self.assertEqual(self.lark.replies[-1][1], "answer")
+        progress = ProgressReply(FakeMessenger(), "om_src", 3600, clock=FakeClock())
+        progress.finish("处理失败", outcome="failed", retry_action=retry)
+        self.assertEqual(progress.lark.replies[-1][1], "处理失败")
+
+    def test_card_failure_falls_back_to_text_status(self):
+        lark = FakeCardMessenger()
+        lark.fail_cards_with = LarkError("Failed to create card content", 230099)
+        with self.assertLogs("feishu_bridge.lark", "WARNING"):
+            progress = self.make(lark)
+        self.assertFalse(progress.card)
+        self.assertEqual(lark.replies[0][2], "progress-om_src")
+        self.assertIn("**⏳ 运行中**", lark.replies[0][1])
+        progress.step("x")
+        self.advance(1)
+        self.assertTrue(progress._tick())
+        self.assertTrue(lark.edits)
+        self.assertFalse(lark.card_updates)
+
+    def test_without_stop_action_or_card_support_status_is_text(self):
+        lark = FakeCardMessenger()
+        progress = ProgressReply(lark, "om_src", 3600, clock=FakeClock())
+        self.addCleanup(progress.stop.set)
+        self.assertFalse(progress.card)
+        self.assertFalse(lark.cards)
+        plain = FakeMessenger()
+        progress = ProgressReply(plain, "om_src", 3600, clock=FakeClock(), stop_action=self.STOP)
+        self.addCleanup(progress.stop.set)
+        self.assertFalse(progress.card)
+
+    def test_refused_card_updates_stop_live_updates(self):
+        progress = self.make()
+        self.lark.fail_updates_with = LarkError("Message can only be modified within 14 days", 230031)
+        progress.step("x")
+        self.advance(1)
+        with self.assertLogs("feishu_bridge.lark", "WARNING"):
+            self.assertFalse(progress._tick())
+        self.assertFalse(progress.live or progress.editable)
+        progress.finish("answer")
+        self.assertEqual(self.lark.replies[-1][1], "answer")
+
+    def test_card_rate_limit_backs_off(self):
+        progress = self.make()
+        self.lark.fail_updates_with = LarkError("frequency limit", 230020)
+        progress.step("x")
+        self.advance(1)
+        with self.assertLogs("feishu_bridge.lark", "WARNING"):
+            self.assertFalse(progress._tick())
+        self.assertTrue(progress.live)
+        self.assertEqual(progress.backoff, 2.0)
 
 
 def fence_lines(chunk):

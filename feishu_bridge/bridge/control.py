@@ -179,13 +179,19 @@ class ControlCommands(BridgeCore):
             return "当前没有运行中的任务。"
         if not incoming.owner and incoming.sender_id != task.sender_id:
             raise PermissionError("只有 owner 或任务发起人可以 `/stop`")
+        task.user_stopped = True
         task.cancel.set()
+        mark_stopping = getattr(task.progress, "mark_stopping", None)
+        if callable(mark_stopping):
+            mark_stopping()  # "正在停止…" on the status message; its ⏹ button goes away
         return "⏹ 正在停止当前任务…"
 
-    def _decide(self, incoming: Incoming, allow: bool, note: str) -> str:
+    def _decide(self, incoming: Incoming, allow: bool, note: str, request_id: str = "") -> str:
+        """/ok or /no answers the oldest pending request; a card button (`request_id`) answers its own."""
         if not incoming.owner:
             raise PermissionError("只有 owner 可以批准或拒绝 agent 的操作")
-        request = self.approvals.resolve(incoming.key, allow, note) if self.approvals is not None else None
+        # Also shows the decision on the request's card, if it was sent as one (buttons.py).
+        request = self._resolve_approval(incoming, allow, note, request_id) if self.approvals is not None else None
         if request is None:
             return "当前没有待批准的请求。"
         task = self._running_task(incoming.key)

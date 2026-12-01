@@ -84,6 +84,11 @@ class SubprocessCodex:
             args.extend(
                 ["--sandbox", "workspace-write" if allow_write else "read-only", "-c", 'approval_policy="never"']
             )
+            if allow_write:
+                # Both sandboxes read the whole disk; workspace-write only writes the workspace and these
+                # (the outbox). Never passed to read-only, where --add-dir would mean writable directories.
+                for directory in request.extra_dirs:
+                    args.extend(["--add-dir", str(directory)])
         args.extend(["-o", str(output_path)])
         if request.thread_id:
             args.extend(["resume", request.thread_id])

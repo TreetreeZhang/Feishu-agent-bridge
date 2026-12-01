@@ -212,13 +212,24 @@ class ApprovalBroker:
             items = self._pending.get(key)
             return items[0].request if items else None
 
-    def resolve(self, key: str, allow: bool, note: str = "") -> ApprovalRequest | None:
-        """Answer the oldest pending request for `key`; return it, or None when nothing was pending."""
+    def pending_all(self, key: str) -> list[ApprovalRequest]:
+        """Every unanswered request for topic `key`, oldest first."""
+        with self._lock:
+            return [item.request for item in self._pending.get(key, ())]
+
+    def resolve(self, key: str, allow: bool, note: str = "", request_id: str = "") -> ApprovalRequest | None:
+        """Answer the oldest pending request for `key`, or exactly `request_id` (a card button) when given.
+
+        Returns the answered request, or None when nothing (or not that request) was pending.
+        """
         with self._lock:
             items = self._pending.get(key)
             if not items:
                 return None
-            item = items.pop(0)
+            index = next((i for i, item in enumerate(items) if item.request.id == request_id), -1) if request_id else 0
+            if index < 0:
+                return None
+            item = items.pop(index)
             if not items:
                 del self._pending[key]
             self._decide(item, allow, "" if allow else _deny_message(note))

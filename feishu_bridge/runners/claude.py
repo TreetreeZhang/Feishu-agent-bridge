@@ -35,8 +35,9 @@ LOGGER = logging.getLogger(__name__)
 #   (`dontAsk` alone is not enough: an allow rule such as `Bash(conda run *)` would still run);
 # - `dontAsk` denies anything that would otherwise prompt; WebFetch/WebSearch are pre-approved explicitly;
 # - `--strict-mcp-config` drops user/project MCP servers, whose tools could have side effects;
-# - `--restricted` confines the file tools to the workspace, so a non-owner cannot read credentials
-#   elsewhere on disk; it also ignores user/project/local settings files (hooks, allow rules, env, model).
+# - `--restricted` confines the file tools to the workspace plus any `--add-dir` directories (the run's
+#   attachments), so a non-owner cannot read credentials elsewhere on disk; it also ignores
+#   user/project/local settings files (hooks, allow rules, env, model).
 READONLY_TOOLS = ("Read", "Grep", "Glob", "WebFetch", "WebSearch")
 READONLY_DENIED_TOOLS = ("Bash", "Edit", "Write", "MultiEdit", "NotebookEdit")
 READONLY_ARGS = (
@@ -93,6 +94,9 @@ class SubprocessClaude:
             args.extend(["--resume", request.thread_id])
         if request.model:
             args.extend(["--model", request.model])
+        for directory in request.extra_dirs:
+            # One value per flag: --add-dir is variadic, and the flag after it ends the list.
+            args.extend(["--add-dir", str(directory)])
         args.extend(self.permission_args(request))
         # Several options are variadic (--tools, --allowedTools, --mcp-config); `--` ends them.
         return [*args, "--", request.prompt]

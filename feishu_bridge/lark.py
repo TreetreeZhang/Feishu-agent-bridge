@@ -8,6 +8,9 @@ Facts this module relies on (verified 2026-11 against lark-cli 1.0.92 and the Fe
   window cannot be edited (230075); post bodies are limited to 30 KB; replies to one chat share
   5 QPS across bots (open.feishu.cn, 编辑消息 / 回复消息).
 - `reply --idempotency-key` maps to the API `uuid` (max 50 chars, deduplicated for 1 hour).
+- Interactive cards (see cards.py) are sent with `+messages-reply --msg-type interactive --content <JSON>`
+  and updated with `im messages patch` (PATCH); card updates have no documented edit-count cap, only
+  14 days, 5 updates/s per message and 30 KB (open.feishu.cn, 更新应用发送的消息卡片).
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ LOGGER = logging.getLogger(__name__)
 MAX_MESSAGE_CHARS = 6000
 MAX_EDITS_PER_MESSAGE = 20
 EDIT_REFUSED_CODES = frozenset({230072, 230075})  # edit cap reached / edit window expired
+CARD_REFUSED_CODES = frozenset({230011, 230031, 230110})  # recalled / older than 14 days / deleted
 RATE_LIMIT_CODES = frozenset({230020, 99991400})
 MAX_IDEMPOTENCY_KEY = 50
 
@@ -41,6 +45,14 @@ class LarkMessenger(Protocol):
     def add_reaction(self, message_id: str, emoji_type: str) -> str: ...
 
     def remove_reaction(self, message_id: str, reaction_id: str) -> None: ...
+
+
+class CardMessenger(Protocol):
+    """Optional messenger methods for interactive cards; callers check with hasattr()."""
+
+    def reply_card(self, message_id: str, card: dict[str, Any], idempotency_key: str) -> str: ...
+
+    def update_card(self, message_id: str, card: dict[str, Any]) -> None: ...
 
 
 class LarkError(RuntimeError):
@@ -219,6 +231,37 @@ class SubprocessLark:
         )
         return str(data.get("message_id") or "")
 
+    def reply_card(self, message_id: str, card: dict[str, Any], idempotency_key: str) -> str:
+        """Reply in thread with an interactive card (Card JSON 2.0); returns the card's message_id."""
+        args = [
+            "im",
+            "+messages-reply",
+            "--message-id",
+            message_id,
+            "--reply-in-thread",
+            "--idempotency-key",
+            _short_key(idempotency_key),
+            "--msg-type",
+            "interactive",
+            f"--content={_card_json(card)}",
+        ]
+        try:
+            data = self._run(args)
+        except LarkError as exc:
+            if exc.code not in RATE_LIMIT_CODES:
+                raise
+            LOGGER.warning("card reply rate-limited; retrying once")
+            self.sleep(1.5)
+            data = self._run(args)
+        if not data.get("message_id"):
+            raise LarkError("Lark card reply did not include a message_id")
+        return str(data["message_id"])
+
+    def update_card(self, message_id: str, card: dict[str, Any]) -> None:
+        """Replace a card the bot sent (PATCH); the card must keep `config.update_multi: true`."""
+        data = json.dumps({"content": _card_json(card)}, ensure_ascii=False)
+        self._run(["im", "messages", "patch", "--message-id", message_id, f"--data={data}"])
+
     def add_reaction(self, message_id: str, emoji_type: str) -> str:
         data = self._run(
             [
@@ -245,6 +288,29 @@ class SubprocessLark:
                 json.dumps({"message_id": message_id, "reaction_id": reaction_id}),
             ]
         )
+
+
+def _card_json(card: dict[str, Any]) -> str:
+    return json.dumps(card, ensure_ascii=False, separators=(",", ":"))
+
+
+def reply_card_or_text(
+    lark: LarkMessenger, message_id: str, card: dict[str, Any] | None, text: str, idempotency_key: str
+) -> tuple[str, bool]:
+    """Reply with `card`, or with the Markdown `text` when there is no card, no card support or it fails.
+
+    Returns (message_id, sent_as_card). Both attempts share the idempotency key, so a card that did go
+    through despite an error is not duplicated.
+    """
+    reply_card = getattr(lark, "reply_card", None)
+    if card is not None and callable(reply_card):
+        try:
+            return reply_card(message_id, card, idempotency_key), True
+        except Exception as exc:  # noqa: BLE001 - the Markdown text carries the same information
+            if str(exc).startswith("找不到 lark-cli"):
+                raise
+            LOGGER.warning("card reply failed (%s); sending Markdown instead", exc)
+    return lark.reply(message_id, text, idempotency_key), False
 
 
 # ---------------------------------------------------------------- detection (read-only) and setup
@@ -354,6 +420,16 @@ def _with_mention(mark: str, chunk: str) -> str:
     return f"{mark}\n\n{chunk}" if _BLOCK_START.match(chunk) else f"{mark} {chunk}"
 
 
+def _cards():
+    """feishu_bridge.cards, imported late because it builds on this module's Markdown helpers."""
+    from feishu_bridge import cards
+
+    return cards
+
+
+_MENTION_ID = re.compile(r'<at user_id="([A-Za-z0-9_-]+)"></at>')
+
+
 class ProgressReply:
     """One live status message per agent run; the final answer goes out as a new reply.
 
@@ -361,23 +437,34 @@ class ProgressReply:
       text(t)   latest assistant text (replaces the previous one); update() is an alias
       step(s)   append one tool step, e.g. "Bash: pytest -q"
       status(s) transient status line, e.g. "等待批准：Bash rm -rf build" ("" clears it)
-      finish(text, outcome="done"|"failed"|"stopped", summary="", mention="")
+      mark_stopping()
+                a stop was requested: the status line says so and the ⏹ button disappears
+      finish(text, outcome="done"|"failed"|"stopped", summary="", mention="", retry_action=None)
                 collapse the status message to one line plus recent steps, then send
                 `text` as new reply(ies) so Feishu notifies the user; `mention` (markup
-                from mention()) prefixes the first chunk.
+                from mention()) prefixes the first chunk. With `retry_action` (a
+                cards.action_value) a failed/stopped result goes out as a card with a 重试
+                button when the messenger supports cards, as Markdown otherwise.
 
-    Feishu allows 20 edits per message, so edits are spread out: the gap before the n-th edit
-    grows along EDIT_GAPS (about an hour of live updates in total), an edit that would only
-    refresh the elapsed time waits at least ELAPSED_REFRESH_SECONDS, the last live edit says that
-    live updates are paused, and one edit stays reserved for the final collapse. Rendering runs in
-    a worker thread, so slow edits never block agent output.
+    Text mode (default): Feishu allows 20 edits per message, so edits are spread out: the gap before
+    the n-th edit grows along EDIT_GAPS (about an hour of live updates in total), an edit that would
+    only refresh the elapsed time waits at least ELAPSED_REFRESH_SECONDS, the last live edit says that
+    live updates are paused, and one edit stays reserved for the final collapse.
+
+    Card mode (`stop_action` given and the messenger has reply_card/update_card): the status message is
+    an interactive card with a ⏹ 停止 button. Card updates are not capped, so the gap stops growing at
+    the end of CARD_EDIT_GAPS and updates never pause. If the card cannot be sent, text mode is used.
+
+    Rendering runs in a worker thread, so slow edits never block agent output.
     """
 
     MAX_STEPS = 8
     LIVE_TEXT_CHARS = 1500
     ELAPSED_REFRESH_SECONDS = 15
     EDIT_GAPS = (1, 2, 3, 5, 8, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 300, 600, 900, 1200)
+    CARD_EDIT_GAPS = (1, 2, 3, 5, 8, 10, 15)
     LIVE_EDITS = MAX_EDITS_PER_MESSAGE - 1
+    STOPPING_LABEL = "正在停止…"
 
     def __init__(
         self,
@@ -387,30 +474,49 @@ class ProgressReply:
         *,
         title: str = "",
         clock: Callable[[], float] = time.monotonic,
+        stop_action: dict[str, Any] | None = None,
     ) -> None:
         self.lark = lark
         self.source_id = source_id
         self.interval = interval
         self.title = title
         self.clock = clock
+        self.stop_action = stop_action
         self.started = clock()
         self.latest = ""
         self.state_line = ""
         self.steps: list[str] = []
         self.step_count = 0
+        self.stopping = False
         self.lock = threading.Lock()
         self.stop = threading.Event()
         self.edits = 0  # successful live edits
         self.live = True  # live edits still allowed
         self.editable = True  # False once Feishu refused edits for good
+        self.card = False  # the status message is an interactive card
         self.backoff = 1.0
         self.finished = False
         signature, self.sent = self._snapshot()
         self.sent_signature = signature
         self.last_edit = self.started
-        self.message_id = lark.reply(source_id, self.sent, f"progress-{source_id}")
+        self.message_id = self._send_status()
         self.worker = threading.Thread(target=self._work, daemon=True)
         self.worker.start()
+
+    def _send_status(self) -> str:
+        key = f"progress-{self.source_id}"
+        reply_card = getattr(self.lark, "reply_card", None)
+        if self.stop_action is not None and callable(reply_card) and callable(getattr(self.lark, "update_card", None)):
+            try:
+                message_id = reply_card(self.source_id, self._card_snapshot()[1], key)
+            except Exception as exc:  # noqa: BLE001 - a text status message works without buttons
+                if str(exc).startswith("找不到 lark-cli"):
+                    raise
+                LOGGER.warning("status card failed for %s (%s); using a text status message", self.source_id, exc)
+            else:
+                self.card = True
+                return message_id
+        return self.lark.reply(self.source_id, self.sent, key)
 
     # -- producer side (agent thread): only touch state under the lock
 
@@ -432,7 +538,16 @@ class ProgressReply:
         with self.lock:
             self.state_line = " ".join((label or "").split())
 
-    # -- rendering
+    def mark_stopping(self, label: str = STOPPING_LABEL) -> None:
+        with self.lock:
+            self.stopping = True
+            self.state_line = " ".join(label.split())
+
+    # -- rendering (callers hold self.lock where noted)
+
+    def _signature(self) -> tuple:
+        """Content without the clock; caller holds the lock."""
+        return (self.state_line, self.step_count, tuple(self.steps), self.latest, self.stopping)
 
     def _header(self, outcome: str = "", summary: str = "") -> str:
         state = OUTCOMES[outcome] if outcome else "⏳ 运行中"
@@ -452,10 +567,13 @@ class ProgressReply:
         lines.extend(f"- {code_span(step)}" for step in self.steps)
         return "\n".join(lines)
 
+    def _live_text(self) -> str:
+        return tail_markdown(neutralize_mentions(self.latest.strip()), self.LIVE_TEXT_CHARS)
+
     def _snapshot(self, paused: bool = False) -> tuple[tuple, str]:
         """(content signature without the clock, rendered Markdown) taken atomically."""
         with self.lock:
-            signature = (self.state_line, self.step_count, tuple(self.steps), self.latest)
+            signature = self._signature()
             blocks = [self._header()]
             if paused:
                 blocks.append(PAUSED_NOTE)
@@ -464,8 +582,38 @@ class ProgressReply:
             if self.steps:
                 blocks.append(self._steps_block())
             if self.latest.strip():
-                blocks.append(tail_markdown(neutralize_mentions(self.latest.strip()), self.LIVE_TEXT_CHARS))
+                blocks.append(self._live_text())
         return signature, "\n\n".join(blocks)
+
+    def _status_card(self, outcome: str = "", summary: str = "") -> dict[str, Any]:
+        """The status card; caller holds the lock. The final card (outcome set) keeps only the steps."""
+        cards = _cards()
+        subtitle = [format_duration(self.clock() - self.started)]
+        if self.step_count:
+            subtitle.append(f"{self.step_count} 步")
+        if self.title:
+            subtitle.append(self.title)
+        if summary:
+            subtitle.append(summary)
+        blocks = []
+        if self.state_line and not outcome:
+            blocks.append(f"> {cards.escape_card_text(self.state_line)}")
+        if self.steps:
+            blocks.append(self._steps_block())
+        if self.latest.strip() and not outcome:
+            blocks.append(cards.card_markdown(self._live_text()))
+        stop_value = None if self.stopping else self.stop_action
+        return cards.status_card(
+            OUTCOMES[outcome] if outcome else "⏳ 运行中",
+            " · ".join(subtitle),
+            "\n\n".join(blocks),
+            outcome=outcome,
+            stop_value=stop_value,
+        )
+
+    def _card_snapshot(self) -> tuple[tuple, dict[str, Any]]:
+        with self.lock:
+            return self._signature(), self._status_card()
 
     def _render(self) -> str:
         return self._snapshot()[1]
@@ -474,7 +622,8 @@ class ProgressReply:
 
     def _gap(self) -> float:
         # The worker also polls only every `interval` seconds, which bounds the edit rate from below.
-        return self.EDIT_GAPS[min(self.edits, len(self.EDIT_GAPS) - 1)] * self.backoff
+        gaps = self.CARD_EDIT_GAPS if self.card else self.EDIT_GAPS
+        return gaps[min(self.edits, len(gaps) - 1)] * self.backoff
 
     def _tick(self) -> bool:
         """Edit the status message if an edit is due; return True when one was sent."""
@@ -482,18 +631,22 @@ class ProgressReply:
             return False
         since = self.clock() - self.last_edit
         with self.lock:
-            changed = (self.state_line, self.step_count, tuple(self.steps), self.latest) != self.sent_signature
+            changed = self._signature() != self.sent_signature
         gap = self._gap()
         if since < (gap if changed else max(self.ELAPSED_REFRESH_SECONDS, 2 * gap)):
             return False
-        last = self.edits + 1 >= self.LIVE_EDITS
-        signature, text = self._snapshot(paused=last)
+        last = not self.card and self.edits + 1 >= self.LIVE_EDITS
+        content: str | dict[str, Any]
+        if self.card:
+            signature, content = self._card_snapshot()
+        else:
+            signature, content = self._snapshot(paused=last)
         self.last_edit = self.clock()
         try:
-            self.lark.edit(self.message_id, text)
+            self._apply(content)
         except Exception as exc:
             code = getattr(exc, "code", None) or _error_code(str(exc))
-            if code in EDIT_REFUSED_CODES:
+            if code in (CARD_REFUSED_CODES if self.card else EDIT_REFUSED_CODES):
                 self.live = self.editable = False
             else:  # rate limit or transient failure: back off; a failed edit does not use the budget
                 self.backoff = min(self.backoff * 2, 16.0)
@@ -501,10 +654,16 @@ class ProgressReply:
             return False
         self.edits += 1
         self.backoff = max(1.0, self.backoff / 2)
-        self.sent, self.sent_signature = text, signature
+        self.sent, self.sent_signature = content, signature
         if last:
             self.live = False
         return True
+
+    def _apply(self, content: str | dict[str, Any]) -> None:
+        if isinstance(content, dict):
+            self.lark.update_card(self.message_id, content)  # type: ignore[attr-defined]
+        else:
+            self.lark.edit(self.message_id, content)
 
     def _work(self) -> None:
         while not self.stop.wait(self.interval):
@@ -515,24 +674,40 @@ class ProgressReply:
             if not self.live:
                 return
 
-    def finish(self, text: str, *, outcome: str = "done", summary: str = "", mention: str = "") -> None:
+    def finish(
+        self,
+        text: str,
+        *,
+        outcome: str = "done",
+        summary: str = "",
+        mention: str = "",
+        retry_action: dict[str, Any] | None = None,
+    ) -> None:
         if self.finished:
             return
         self.finished = True
         self.stop.set()
         self.worker.join()
+        final_status: str | dict[str, Any]
         with self.lock:
-            blocks = [self._header(outcome, summary)]
-            if self.steps:
-                blocks.append(self._steps_block())
-            final_status = "\n\n".join(blocks)
+            if self.card:
+                final_status = self._status_card(outcome, summary)
+            else:
+                blocks = [self._header(outcome, summary)]
+                if self.steps:
+                    blocks.append(self._steps_block())
+                final_status = "\n\n".join(blocks)
         if self.editable:
             try:
-                self.lark.edit(self.message_id, final_status)
+                self._apply(final_status)
                 self.sent = final_status
             except Exception as exc:
                 LOGGER.warning("final status edit failed for %s: %s", self.source_id, exc)
-        chunks = split_text(neutralize_mentions((text or "").strip()), MAX_MESSAGE_CHARS - 200) or [EMPTY_ANSWER]
+        body = neutralize_mentions((text or "").strip())
+        if retry_action is not None and outcome in {"failed", "stopped"}:
+            if self._send_result_card(body, outcome, mention, retry_action):
+                return
+        chunks = split_text(body, MAX_MESSAGE_CHARS - 200) or [EMPTY_ANSWER]
         if mention:
             chunks[0] = _with_mention(mention, chunks[0])
         failures: list[tuple[int, Exception]] = []
@@ -548,6 +723,22 @@ class ProgressReply:
                 f"最终回复有 {len(failures)}/{len(chunks)} 段发送失败：{first}",
                 getattr(first, "code", None),
             )
+
+    def _send_result_card(self, text: str, outcome: str, mention: str, retry_action: dict[str, Any]) -> bool:
+        """Send a failed/stopped result as one card with a 重试 button; False when Markdown must be used."""
+        reply_card = getattr(self.lark, "reply_card", None)
+        if not callable(reply_card) or len(text) > MAX_MESSAGE_CHARS - 200:
+            return False
+        match = _MENTION_ID.search(mention or "")
+        card = _cards().result_card(
+            outcome, text or EMPTY_ANSWER, mention_id=match.group(1) if match else "", retry_value=retry_action
+        )
+        try:
+            reply_card(self.source_id, card, f"final-{self.source_id}-0")
+        except Exception as exc:  # noqa: BLE001 - the Markdown reply below carries the same text
+            LOGGER.warning("result card failed for %s (%s); sending Markdown instead", self.source_id, exc)
+            return False
+        return True
 
 
 # ---------------------------------------------------------------- Markdown-aware splitting

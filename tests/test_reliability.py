@@ -1,5 +1,6 @@
 """Regression tests for authorization and real subprocess lifecycle boundaries."""
 
+import json
 import logging
 import signal
 import subprocess
@@ -16,6 +17,7 @@ try:
 except ModuleNotFoundError:  # run as tests.test_reliability from the repository root
     from tests.test_bridge import BASE_EVENT, make_bridge, make_config
 
+from feishu_bridge.cards import CardAction, CardCallbacks, action_value
 from feishu_bridge.commands import extract_command, is_retry_command
 from feishu_bridge.config import FolderBinding
 from feishu_bridge.events import MAX_RESTART_DELAY, EventDispatcher, consume_events, restart_delay
@@ -228,3 +230,186 @@ consume_events(config,Bridge(config,Store(config.db_path),build_runners(config),
                 if child.poll() is None:
                     child.kill()
                     child.wait()
+
+
+def card_click(name, ref="", event_id="ev_1", root_id="om_root"):
+    """A card.action.trigger event as lark-cli prints it."""
+    return {
+        "type": "card.action.trigger",
+        "event_id": event_id,
+        "operator_id": "ou_user",
+        "message_id": "om_card",
+        "chat_id": "oc_chat",
+        "token": "c-token",
+        "action_tag": "button",
+        "action_value": json.dumps(action_value(name, root_id, ref)),
+        "form_value": "",
+    }
+
+
+class CardTarget:
+    """Bridge stand-in for the dispatcher and consumers; handle_event blocks until `release` is set."""
+
+    def __init__(self, cards=True, block=False):
+        self.runners = {}
+        self.events = []
+        self.actions = []  # (CardAction, thread name)
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.acted = threading.Event()
+        self.block = block
+        if cards:
+            self.handle_card_action = self._handle_card_action
+
+    def accepts(self, event):
+        return True
+
+    def is_control(self, event):
+        return False
+
+    def notify_queued(self, event, ahead):
+        pass
+
+    def cancel_all(self):
+        self.release.set()
+
+    def handle_event(self, event):
+        self.events.append(event)
+        self.entered.set()
+        if self.block:
+            self.release.wait(5)
+
+    def _handle_card_action(self, action):
+        self.actions.append((action, threading.current_thread().name))
+        self.acted.set()
+
+
+class CardDispatchTests(unittest.TestCase):
+    def test_buttons_bypass_the_queue_but_retry_waits_for_its_topic(self):
+        target = CardTarget(block=True)
+        dispatcher = EventDispatcher(target, 1)
+        self.addCleanup(dispatcher.shutdown)
+        self.addCleanup(target.release.set)
+        dispatcher.submit({"chat_id": "oc_chat", "root_id": "om_root", "message_id": "om_run"})
+        self.assertTrue(target.entered.wait(2))
+        dispatcher.submit_card_action(card_click("stop", "om_run"))
+        self.assertTrue(target.acted.wait(2))  # handled while the only task worker is busy
+        self.assertEqual(target.actions[0][0].name, "stop")
+        self.assertTrue(target.actions[0][1].startswith("bridge-control"))
+        target.acted.clear()
+        dispatcher.submit_card_action(card_click("retry", event_id="ev_2"))
+        self.assertFalse(target.acted.wait(0.2))
+        self.assertEqual(dispatcher.queue_depth("oc_chat:om_root"), 1)
+        target.release.set()
+        self.assertTrue(target.acted.wait(2))
+        action, thread = target.actions[1]
+        self.assertIsInstance(action, CardAction)
+        self.assertEqual((action.name, action.key), ("retry", "oc_chat:om_root"))
+        self.assertTrue(thread.startswith("bridge-task"))
+
+    def test_foreign_clicks_and_bridges_without_buttons_are_ignored(self):
+        target = CardTarget()
+        dispatcher = EventDispatcher(target, 1)
+        self.addCleanup(dispatcher.shutdown)
+        with self.assertLogs("feishu_bridge.events", "INFO") as logs:
+            dispatcher.submit_card_action({**card_click("ok"), "action_value": '{"action": "approve"}'})
+        self.assertIn("not a bridge button", logs.output[0])
+        plain = CardTarget(cards=False)
+        other = EventDispatcher(plain, 1)
+        self.addCleanup(other.shutdown)
+        other.submit_card_action(card_click("retry"))
+        self.assertEqual(other.queue_depth("oc_chat:om_root"), 0)
+        dispatcher.shutdown()
+        other.shutdown()
+        self.assertFalse(target.actions)
+
+
+FAKE_CLI = """#!{python}
+import json, sys, time
+key = sys.argv[3]
+with open({log!r}, "a") as log:
+    log.write(key + "\\n")
+if key == "card.action.trigger":
+{card}
+time.sleep(0.05)
+"""
+
+CARD_READY = """    print("[event] ready event_key=card.action.trigger", file=sys.stderr, flush=True)
+    print(json.dumps({event}), flush=True)
+    time.sleep(0.2)
+    sys.exit(0)"""
+
+CARD_REFUSED = """    print(json.dumps({"ok": False, "identity": "bot", "error": {"type": "validation",
+        "subtype": "failed_precondition",
+        "message": "EventKey card.action.trigger requires callbacks not subscribed in console: card.action.trigger",
+        "hint": "subscribe these callbacks"}}, indent=2), file=sys.stderr, flush=True)
+    sys.exit(2)"""
+
+
+class CardConsumerTests(unittest.TestCase):
+    def run_consumers(self, target, card_branch, until, timeout=10):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        folder = Path(temp.name)
+        log = folder / "starts.log"
+        log.touch()
+        fake_cli = folder / "lark"
+        fake_cli.write_text(FAKE_CLI.format(python=sys.executable, log=str(log), card=card_branch))
+        fake_cli.chmod(0o755)
+        config = make_config(folder, lark_cli=str(fake_cli), restart_delay_seconds=0.01)
+        stop = threading.Event()
+
+        def watch():
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline and not until(log.read_text().split()):
+                time.sleep(0.02)
+            stop.set()
+
+        watcher = threading.Thread(target=watch)
+        watcher.start()
+        worker = threading.Thread(target=consume_events, args=(config, target, stop))
+        worker.start()
+        worker.join(timeout + 10)
+        watcher.join()
+        self.assertFalse(worker.is_alive())
+        return log.read_text().split()
+
+    def test_card_consumer_runs_beside_message_consumer(self):
+        target = CardTarget()
+        event = card_click("ok", "a1")
+        starts = self.run_consumers(target, CARD_READY.format(event=repr(event)), lambda _: target.acted.is_set())
+        self.assertIn("im.message.receive_v1", starts)
+        self.assertIn("card.action.trigger", starts)
+        action = target.actions[0][0]
+        self.assertEqual((action.name, action.ref, action.operator_id), ("ok", "a1", "ou_user"))
+        self.assertIsInstance(target.card_callbacks, CardCallbacks)
+        self.assertTrue(target.card_callbacks.available)
+
+    def test_refused_card_consumer_turns_buttons_off_and_retries_slowly(self):
+        target = CardTarget()
+        target.card_callbacks = existing = CardCallbacks()
+        existing.mark_ready()
+        with (
+            patch("feishu_bridge.events.CARD_UNAVAILABLE_RETRY_SECONDS", 0.05),
+            self.assertLogs("feishu_bridge.events", logging.DEBUG) as logs,
+        ):
+            starts = self.run_consumers(
+                target, CARD_REFUSED, lambda keys: keys.count("card.action.trigger") >= 3 and not existing.available
+            )
+        self.assertGreaterEqual(starts.count("card.action.trigger"), 3)
+        self.assertIs(target.card_callbacks, existing)
+        self.assertFalse(existing.available)
+        self.assertIn("callbacks not subscribed", existing.detail)
+        self.assertIn("subscribe these callbacks", existing.detail)
+        refused = [record for record in logs.records if "card buttons are off" in record.getMessage()]
+        # Each restart follows a logged refusal; the last run may still be exiting when the test stops it.
+        self.assertGreaterEqual(len(refused), starts.count("card.action.trigger") - 1)
+        self.assertEqual([record.levelno for record in refused].count(logging.WARNING), 1)
+        # The JSON error dump is summarized, not logged line by line.
+        self.assertFalse([record for record in logs.records if '"subtype"' in record.getMessage()])
+
+    def test_no_card_consumer_without_handler(self):
+        target = CardTarget(cards=False)
+        starts = self.run_consumers(target, CARD_READY.format(event="{}"), lambda keys: len(keys) >= 2)
+        self.assertEqual(set(starts), {"im.message.receive_v1"})
+        self.assertFalse(hasattr(target, "card_callbacks"))

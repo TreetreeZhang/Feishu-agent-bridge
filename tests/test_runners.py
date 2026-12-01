@@ -318,6 +318,18 @@ class CodexRunnerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             runner.command(request(access="admin"), Path("/tmp/out"))
 
+    def test_extra_dirs_are_writable_only_for_workspace_write(self) -> None:
+        runner = SubprocessCodex("codex", 10, ())
+        dirs = (Path("/state/inbox/t"), Path("/state/outbox/om_1"))
+        write = runner.command(request(access="write", thread_id="th", extra_dirs=dirs), Path("/tmp/out"))
+        added = [write[index + 1] for index, arg in enumerate(write) if arg == "--add-dir"]
+        self.assertEqual(added, ["/state/inbox/t", "/state/outbox/om_1"])
+        self.assertLess(write.index("--add-dir"), write.index("resume"))  # exec flags stay before resume
+        # Read-only reads the whole disk anyway; --add-dir there would grant writes.
+        self.assertNotIn("--add-dir", runner.command(request(extra_dirs=dirs), Path("/tmp/out")))
+        bypass = SubprocessCodex("codex", 10, (), disable_sandbox=True)
+        self.assertNotIn("--add-dir", bypass.command(request(access="write", extra_dirs=dirs), Path("/tmp/out")))
+
     def test_disable_sandbox_uses_bypass_flag(self) -> None:
         runner = SubprocessCodex("codex", 10, (), disable_sandbox=True)
         command = runner.command(request(access="write"), Path("/tmp/out"))
@@ -420,6 +432,17 @@ class CursorRunnerTests(unittest.TestCase):
                 writable = runner.command(request(access=access))
                 self.assertIn("--force", writable)
                 self.assertNotIn("--mode", writable)
+
+    def test_extra_dirs_become_workspace_roots(self) -> None:
+        runner = SubprocessCursor("cursor-agent", 10)
+        dirs = (Path("/state/inbox/t"), Path("/state/outbox/om_1"))
+        for access in ("readonly", "write"):
+            with self.subTest(access=access):
+                command = runner.command(request(access=access, extra_dirs=dirs))
+                added = [command[index + 1] for index, arg in enumerate(command) if arg == "--add-dir"]
+                self.assertEqual(added, ["/state/inbox/t", "/state/outbox/om_1"])
+                self.assertEqual(command[-2:], ["--", "看看"])
+        self.assertEqual(option(runner.command(request(extra_dirs=dirs)), "--mode"), "ask")
 
     def test_resume_and_model_flags(self) -> None:
         runner = SubprocessCursor("cursor-agent", 10)
@@ -542,6 +565,29 @@ class ClaudeRunnerTests(unittest.TestCase):
                 "改",
             ],
         )
+
+    def test_extra_dirs_become_add_dir_flags(self) -> None:
+        dirs = (Path("/state/inbox/topic"), Path("/state/outbox/om_1"))
+        readonly = SubprocessClaude("claude", None).command(request(prompt="看图", extra_dirs=dirs))
+        self.assertEqual(readonly[5:9], ["--add-dir", "/state/inbox/topic", "--add-dir", "/state/outbox/om_1"])
+        # The restricted read-only arguments are unchanged and still follow, so --add-dir ends at a flag.
+        self.assertEqual(tuple(readonly[9:-2]), READONLY_ARGS)
+        self.assertEqual(readonly[-2:], ["--", "看图"])
+        write = SubprocessClaude("claude", None).command(request(access="write", model="haiku", extra_dirs=dirs[:1]))
+        self.assertEqual(
+            write[5:],
+            [
+                "--model",
+                "haiku",
+                "--add-dir",
+                "/state/inbox/topic",
+                "--permission-mode",
+                "bypassPermissions",
+                "--",
+                "看看",
+            ],
+        )
+        self.assertNotIn("--add-dir", SubprocessClaude("claude", None).command(request()))
 
     def test_ask_command_uses_approval_args(self) -> None:
         channel = ApprovalChannel("/run/bridge.sock", "tok")
