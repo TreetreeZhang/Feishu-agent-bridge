@@ -33,6 +33,7 @@ __all__ = ["HANDOFF_PROMPT", "Bridge", "BridgeCore", "Incoming", "RunningTask"]
 LOGGER = logging.getLogger(__name__)
 
 QUEUED_NOTICE = "⏳ 已排队（前面还有 {ahead} 个），当前任务完成后自动处理；@我 `/stop` 可中止当前任务。"
+QUEUED_REACTION = "OneSecond"  # "稍等" on a message that waits for the topic's running task
 
 
 class Bridge(Routing, ControlCommands, TopicCommands, AgentRuns, Resumption, ApprovalRelay, CardButtons, Profiles):
@@ -78,6 +79,7 @@ class Bridge(Routing, ControlCommands, TopicCommands, AgentRuns, Resumption, App
         heartbeat.start()
         try:
             with self._session_lock(incoming.key):
+                self._clear_queued_reaction(message_id)
                 working_reaction = self._add_reaction(message_id, "OnIt") if react else ""
                 outcome, error = self._process(incoming)
                 if react:
@@ -113,13 +115,38 @@ class Bridge(Routing, ControlCommands, TopicCommands, AgentRuns, Resumption, App
         return "done", ""
 
     def notify_queued(self, event: dict[str, Any], ahead: int) -> None:
-        """Tell the sender once that their message waits behind `ahead` tasks of the same topic."""
+        """Mark a message that waits behind `ahead` tasks of its topic with a ⏳ reaction (a notice if that fails)."""
         incoming = self._incoming(event)
         if incoming is None or ahead <= 0:
             return
         if self.store.message_status(incoming.message_id) is not None:
             return  # already processed or in progress (redelivery)
+        with self.queued_lock:
+            if incoming.message_id in self.queued_reactions:
+                return
+        reaction_id = self._add_reaction(incoming.message_id, QUEUED_REACTION)
+        if reaction_id:
+            with self.queued_lock:  # its turn may have come meanwhile (claimed before _clear_queued_reaction)
+                started = self.store.message_status(incoming.message_id) is not None
+                if not started:
+                    self.queued_reactions[incoming.message_id] = reaction_id
+            if started:
+                self._clear_reaction(incoming.message_id, reaction_id)
+            return
         try:
             self.lark.reply(incoming.message_id, QUEUED_NOTICE.format(ahead=ahead), f"queued-{incoming.message_id}")
         except Exception:  # noqa: BLE001 - the notice is best effort
             LOGGER.warning("failed to send queued notice for %s", incoming.message_id, exc_info=True)
+
+    def _clear_queued_reaction(self, message_id: str) -> None:
+        """Its turn came: drop the ⏳ reaction (the working reaction follows)."""
+        with self.queued_lock:
+            reaction_id = self.queued_reactions.pop(message_id, "")
+        if reaction_id:
+            self._clear_reaction(message_id, reaction_id)
+
+    def _clear_reaction(self, message_id: str, reaction_id: str) -> None:
+        try:
+            self.lark.remove_reaction(message_id, reaction_id)
+        except Exception:  # noqa: BLE001 - cosmetic
+            LOGGER.warning("failed to remove queued reaction from %s", message_id, exc_info=True)

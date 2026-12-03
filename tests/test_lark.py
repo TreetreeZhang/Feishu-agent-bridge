@@ -6,7 +6,7 @@ import subprocess
 import time
 import unittest
 
-from feishu_bridge.cards import action_value
+from feishu_bridge.cards import action_value, card_json
 from feishu_bridge.lark import (
     MAX_EDITS_PER_MESSAGE,
     PAUSED_NOTE,
@@ -20,6 +20,7 @@ from feishu_bridge.lark import (
     detect_user_open_id,
     escape_markdown,
     format_duration,
+    group_steps,
     mention,
     neutralize_mentions,
     prepare_markdown,
@@ -95,6 +96,8 @@ class FakeCardMessenger(FakeMessenger):
         self.card_updates = []  # (message_id, card)
         self.fail_cards_with = None
         self.fail_updates_with = None
+        self.deleted = []
+        self.fail_deletes_with = None
 
     def reply_card(self, message_id, card, idempotency_key):
         if self.fail_cards_with is not None:
@@ -106,6 +109,11 @@ class FakeCardMessenger(FakeMessenger):
         if self.fail_updates_with is not None:
             raise self.fail_updates_with
         self.card_updates.append((message_id, card))
+
+    def delete_message(self, message_id):
+        if self.fail_deletes_with is not None:
+            raise self.fail_deletes_with
+        self.deleted.append(message_id)
 
 
 def card_buttons(card):
@@ -333,16 +341,43 @@ class ProgressReplyTests(unittest.TestCase):
         progress._tick()
         self.assertNotIn("等待批准", self.lark.edits[-1][1])
 
-    def test_steps_are_capped_with_omitted_count(self):
+    def test_steps_are_grouped_and_only_the_latest_rows_shown(self):
         progress = self.make()
-        for index in range(12):
-            progress.step(f"Read: f{index}.py")
+        for index in range(5):
+            progress.step(f"读取: f{index}.py")
+        progress.step("命令: pytest -q")
+        progress.step("命令: ruff check .")
         self.advance(1)
         progress._tick()
         text = self.lark.edits[-1][1]
-        self.assertIn("…（前 4 步已省略）", text)
-        self.assertIn("f11.py", text)
-        self.assertNotIn("f3.py", text)
+        self.assertIn("7 步", text)
+        self.assertIn("- `读取 ×5: f0.py, f1.py, f2.py 等 5 个`\n- `命令 ×2: ruff check .`", text)
+        self.assertNotIn("省略", text)
+        for index in range(12):
+            progress.step(f"工具{index}: x")
+        self.advance(5)
+        progress._tick()
+        text = self.lark.edits[-1][1]
+        self.assertIn("19 步", text)  # the header keeps the total
+        self.assertIn("工具11: x", text)
+        self.assertIn("工具4: x", text)
+        self.assertNotIn("工具3: x", text)  # 8 rows
+        self.assertNotIn("读取", text)
+
+    def test_group_steps(self):
+        self.assertEqual(
+            group_steps(["读取: a.py", "读取: a.py", "更新待办", "更新待办", "命令: ls", "修改: b.py", "修改: c.py"]),
+            ["读取 ×2: a.py", "更新待办 ×2", "命令: ls", "修改 ×2: b.py, c.py"],
+        )
+        self.assertEqual(group_steps(["命令: a", "命令: " + "x" * 300]), [("命令 ×2: " + "x" * 300)[:160]])
+
+    def test_process_keeps_each_narration_between_steps(self):
+        progress = self.make()
+        progress.text("one")
+        progress.step("命令: a")
+        progress.text("two")
+        progress.text("three")  # a new message without a step in between
+        self.assertEqual(progress.timeline, [("text", "one"), ("step", "命令: a"), ("text", "two"), ("text", "three")])
 
     def test_live_text_is_a_fence_balanced_tail(self):
         progress = self.make()
@@ -541,6 +576,14 @@ class CardLarkTests(unittest.TestCase):
         data = json.loads([arg for arg in command if arg.startswith("--data=")][0].removeprefix("--data="))
         self.assertEqual(json.loads(data["content"]), self.CARD)
 
+    def test_delete_message_recalls_it(self):
+        run = FakeRun(ok({}))
+        SubprocessLark("lark-cli", "bot", run=run).delete_message("om_status")
+        command = run.commands[0]
+        self.assertEqual(command[:4], ["lark-cli", "im", "messages", "delete"])
+        self.assertEqual(json.loads(command[command.index("--params") + 1]), {"message_id": "om_status"})
+        self.assertIn("--yes", command)  # lark-cli refuses high-risk writes without it
+
     def test_reply_card_or_text(self):
         lark = FakeCardMessenger()
         self.assertEqual(reply_card_or_text(lark, "om_src", self.CARD, "text", "k1"), ("om_card1", True))
@@ -614,30 +657,101 @@ class CardProgressReplyTests(unittest.TestCase):
         self.assertEqual(card_buttons(card), [])
         self.assertIn("正在停止", card_text(card))
 
-    def test_finish_collapses_card_and_sends_markdown_answer(self):
+    def test_finish_sends_one_answer_card_with_the_process_and_recalls_the_status(self):
         progress = self.make(title="codex")
-        progress.step("Bash: make")
-        progress.text("partial")
+        progress.text("先看")
+        progress.text("先看一下测试。")  # the same message, streamed further
+        progress.step("命令: make")
+        progress.step("读取: a.py")
+        progress.text("All good.")
         self.advance(75)
         progress.finish("All good.", outcome="done", summary="$0.42", mention=mention("ou_me"))
-        final = self.lark.card_updates[-1][1]
-        self.assertEqual(final["header"]["title"]["content"], "✅ 完成")
-        self.assertEqual(final["header"]["template"], "green")
-        self.assertEqual(final["header"]["subtitle"]["content"], "1m15s · 1 步 · codex · $0.42")
-        self.assertEqual(card_buttons(final), [])
-        self.assertNotIn("partial", card_text(final))
-        self.assertEqual(self.lark.replies[-1], ("om_src", '<at user_id="ou_me"></at> All good.', "final-om_src-0"))
+        self.assertEqual(len(self.lark.cards), 2)  # the status card, then the answer
+        _, card, key = self.lark.cards[-1]
+        self.assertEqual(key, "final-om_src-0")
+        self.assertEqual(card["header"]["title"]["content"], "✅ 完成")
+        self.assertEqual(card["header"]["template"], "green")
+        self.assertEqual(card["header"]["subtitle"]["content"], "1m15s · 2 步 · codex · $0.42")
+        answer, panel = card["body"]["elements"]
+        self.assertEqual(answer["content"], "<at id=ou_me></at> All good.")
+        self.assertEqual((panel["tag"], panel["expanded"]), ("collapsible_panel", False))
+        self.assertEqual(panel["header"]["title"]["content"], "完整过程 · 2 步")
+        # In order, without the answer again.
+        self.assertEqual(panel["elements"][0]["content"], "先看一下测试。\n\n- `命令: make`\n- `读取: a.py`")
+        self.assertEqual(card_buttons(card), [])
+        self.assertEqual(self.lark.deleted, [progress.message_id])
+        self.assertFalse(self.lark.replies or self.lark.card_updates)
 
     def test_failed_result_is_a_card_with_retry(self):
         retry = action_value("retry", "om_root")
         progress = self.make()
+        progress.step("命令: make")
         progress.finish(r"处理失败：boom \*", outcome="failed", mention=mention("ou_me"), retry_action=retry)
         _, card, key = self.lark.cards[-1]
         self.assertEqual(key, "final-om_src-0")
         self.assertEqual(card["header"]["title"]["content"], "❌ 处理失败")
         self.assertEqual(card_buttons(card), [retry])
         self.assertIn("<at id=ou_me></at> 处理失败：boom &#42;", card_text(card))
+        self.assertIn("命令: make", card_text(card))
+        self.assertEqual(self.lark.deleted, [progress.message_id])
         self.assertFalse(self.lark.replies)
+
+    def test_steps_cannot_mention_anyone(self):
+        progress = self.make()
+        progress.step("命令: echo <at id=all></at>")
+        self.advance(1)
+        progress._tick()
+        progress.finish("ok", mention=mention("ou_me"))
+        for card in (self.lark.card_updates[-1][1], self.lark.cards[-1][1]):  # live status, result
+            self.assertNotRegex(card_text(card), r"(?i)<at id=all")
+
+    def test_quiet_stop_turns_the_status_card_into_the_result(self):
+        retry = action_value("retry", "om_root")
+        progress = self.make()
+        progress.step("命令: sleep 100")
+        progress.finish("已停止。", outcome="stopped", retry_action=retry)
+        self.assertEqual(len(self.lark.cards), 1)  # no new message: whoever stopped it is watching
+        message_id, card = self.lark.card_updates[-1]
+        self.assertEqual(message_id, progress.message_id)
+        self.assertEqual(card["header"]["title"]["content"], "⏹ 已停止")
+        self.assertEqual(card_buttons(card), [retry])
+        self.assertIn("已停止。", card_text(card))
+        self.assertIn("sleep 100", card_text(card))
+        self.assertFalse(self.lark.deleted or self.lark.replies)
+
+    def test_status_card_is_collapsed_when_it_cannot_be_recalled(self):
+        progress = self.make()
+        progress.step("命令: make")
+        self.lark.fail_deletes_with = LarkError("recall window passed", 230099)
+        with self.assertLogs("feishu_bridge.lark", "WARNING"):
+            progress.finish("done", mention=mention("ou_me"))
+        self.assertIn("done", card_text(self.lark.cards[-1][1]))
+        message_id, collapsed = self.lark.card_updates[-1]
+        self.assertEqual(message_id, progress.message_id)
+        self.assertEqual(collapsed["header"]["title"]["content"], "✅ 完成")
+        self.assertIn("命令: make", card_text(collapsed))
+
+    def test_long_answer_stays_markdown_and_the_status_card_keeps_the_steps(self):
+        progress = self.make()
+        progress.step("命令: make")
+        answer = "\n\n".join(f"paragraph {index} " + "word " * 200 for index in range(20))
+        progress.finish(answer, mention=mention("ou_me"))
+        self.assertEqual(len(self.lark.cards), 1)
+        self.assertEqual(self.lark.card_updates[-1][1]["header"]["title"]["content"], "✅ 完成")
+        self.assertGreater(len(self.lark.replies), 1)
+        self.assertFalse(self.lark.deleted)
+
+    def test_process_is_trimmed_from_the_start_to_fit_a_card(self):
+        progress = self.make()
+        for index in range(ProgressReply.MAX_TIMELINE + 50):
+            progress.step(f"命令: {index:04d} " + "长" * 150)
+        progress.finish("ok", mention=mention("ou_me"))
+        card = self.lark.cards[-1][1]
+        self.assertLessEqual(len(card_json(card).encode("utf-8")), ProgressReply.CARD_MAX_BYTES)
+        process = card["body"]["elements"][1]["elements"][0]["content"]
+        self.assertTrue(process.startswith("…（更早的 "))
+        self.assertIn(f"{ProgressReply.MAX_TIMELINE + 49:04d}", process)  # the latest steps stay
+        self.assertEqual(card["body"]["elements"][1]["header"]["title"]["content"], "完整过程 · 450 步")
 
     def test_retry_card_falls_back_to_markdown(self):
         retry = action_value("retry", "om_root")
@@ -651,7 +765,8 @@ class CardProgressReplyTests(unittest.TestCase):
         # Not for successful answers, and text messengers ignore retry_action.
         progress = self.make()
         progress.finish("answer", outcome="done", retry_action=retry)
-        self.assertEqual(self.lark.replies[-1][1], "answer")
+        self.assertIn("answer", card_text(self.lark.card_updates[-1][1]))
+        self.assertEqual(card_buttons(self.lark.card_updates[-1][1]), [])
         progress = ProgressReply(FakeMessenger(), "om_src", 3600, clock=FakeClock())
         progress.finish("处理失败", outcome="failed", retry_action=retry)
         self.assertEqual(progress.lark.replies[-1][1], "处理失败")
@@ -689,8 +804,9 @@ class CardProgressReplyTests(unittest.TestCase):
         with self.assertLogs("feishu_bridge.lark", "WARNING"):
             self.assertFalse(progress._tick())
         self.assertFalse(progress.live or progress.editable)
-        progress.finish("answer")
-        self.assertEqual(self.lark.replies[-1][1], "answer")
+        progress.finish("answer")  # the status card cannot change: the result is a new card
+        self.assertIn("answer", card_text(self.lark.cards[-1][1]))
+        self.assertEqual(self.lark.deleted, [progress.message_id])
 
     def test_card_rate_limit_backs_off(self):
         progress = self.make()

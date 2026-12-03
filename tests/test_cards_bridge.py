@@ -43,6 +43,7 @@ class CardLark(FakeLark):
         super().__init__()
         self.cards = []  # (reply_to, card, key, message_id)
         self.updates = []  # (message_id, card)
+        self.deleted = []
 
     def reply_card(self, message_id, card, idempotency_key):
         card_id = f"om_card{len(self.cards) + 1}"
@@ -51,6 +52,9 @@ class CardLark(FakeLark):
 
     def update_card(self, message_id, card):
         self._record(self.updates, (message_id, card))
+
+    def delete_message(self, message_id):
+        self._record(self.deleted, message_id)
 
     def wait_for_card(self, title, count=1, timeout=3):
         def match():
@@ -169,15 +173,40 @@ class StopAndRetryButtonTests(CardBridgeTestCase):
         bridge.handle_card_action(click(stop, status_id, event_id="ev_stop"))  # the run's sender
         worker.join(3)
         self.assertFalse(worker.is_alive())
+        # The sender is watching: no new message, the status card itself offers 🔁 重试 (no typed hint).
         final = lark.updated(status_id)[-1]
         self.assertEqual(final["header"]["title"]["content"], "⏹ 已停止")
-        self.assertEqual(buttons(final), [])
-        # The stopped notice is a card that @-mentions the sender and offers 🔁 重试 instead of a typed hint.
-        _, notice, notice_key, _ = lark.wait_for_card("⏹ 已停止")
-        self.assertEqual(notice_key, "final-om_root-0")
-        self.assertEqual(buttons(notice), [action_value("retry", "om_root")])
-        self.assertIn("<at id=ou_user></at> 已停止。", text_of(notice))
+        self.assertEqual(buttons(final), [action_value("retry", "om_root")])
+        self.assertIn("已停止。", text_of(final))
+        self.assertNotIn("<at id=", text_of(final))
+        self.assertEqual(len(lark.cards), 1)
+        self.assertEqual(lark.deleted, [])
         self.assertFalse([text for text in lark.texts() if "/retry" in text])
+
+    def test_stop_by_someone_else_notifies_the_sender_and_typed_stop_needs_no_reply(self) -> None:
+        started = threading.Event()
+
+        def block(request, hooks):
+            started.set()
+            if request.cancel.wait(3):
+                raise AgentCancelled("cancelled")
+
+        runner = FakeRunner("codex", [block])
+        config = make_config(self.folder, write_senders=frozenset({"ou_owner"}))
+        bridge, _, lark = self.make(config, make_runners(codex=runner))
+        worker = run_in_thread(bridge.handle_event, message("om_root", "长任务", sender_id="ou_user"))
+        self.assertTrue(started.wait(3))
+        _, _, _, status_id = lark.wait_for_card("⏳ 运行中")
+        bridge.handle_control(message("om_stop", "/stop", root_id="om_root", sender_id="ou_owner"))
+        worker.join(3)
+        self.assertFalse(worker.is_alive())
+        self.assertFalse([text for text in lark.texts() if "正在停止" in text])  # the status card says it
+        self.assertIn(("om_stop", "OK"), [(mid, emoji) for mid, emoji, _ in lark.reactions])
+        _, notice, key, _ = lark.wait_for_card("⏹ 已停止")
+        self.assertEqual(key, "final-om_root-0")
+        self.assertIn("<at id=ou_user></at> 已停止。", text_of(notice))
+        self.assertEqual(buttons(notice), [action_value("retry", "om_root")])
+        self.assertEqual(lark.deleted, [status_id])
 
     def test_retry_button_reruns_the_request_for_its_sender_only(self) -> None:
         runner = FakeRunner("codex", [RuntimeError("boom")])
@@ -200,7 +229,8 @@ class StopAndRetryButtonTests(CardBridgeTestCase):
         self.assertEqual(buttons(retired), [])
         self.assertIn("已重试", text_of(retired))
         self.assertIn("处理失败：boom", text_of(retired))  # the card keeps its content
-        self.assertEqual(lark.replies[-1][0], failed_id)  # the answer goes to the thread via the card
+        self.assertEqual(lark.cards[-1][0], failed_id)  # the answer goes to the thread via the card
+        self.assertEqual(lark.cards[-1][1]["header"]["title"]["content"], "✅ 完成")
         self.assertIsNone(bridge.store.get_pending_request("oc_chat:om_root"))
 
         bridge.handle_card_action(click(retry, failed_id, event_id="ev_2", card=failed))  # redelivered

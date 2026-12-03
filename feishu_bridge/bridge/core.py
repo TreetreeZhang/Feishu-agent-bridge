@@ -63,6 +63,7 @@ class RunningTask:
     approval_shown: bool = False  # the status line currently shows "等待批准：…"
     approval_cards: dict[str, tuple[str, str]] = field(default_factory=dict)  # request id -> (card id, summary)
     user_stopped: bool = False  # stopped by /stop, so a shutdown at the same time does not continue it later
+    stopped_by: str = ""  # open_id of whoever sent /stop or pressed ⏹
 
 
 class BridgeCore:
@@ -101,6 +102,9 @@ class BridgeCore:
         self.claude_agents: Callable[[], dict[str, dict] | None] = lambda: claude_live_sessions(self.config.claude_cli)
         self.session_listings: dict[str, list[str]] = {}  # chat_id -> session ids of its last /sessions
         self.listings_lock = threading.Lock()
+        # Messages waiting behind a running task of their topic: message id -> id of their ⏳ reaction.
+        self.queued_reactions: dict[str, str] = {}
+        self.queued_lock = threading.Lock()
         self.follow_lock = threading.Lock()  # one /follow at a time: ownership check, new topic, binding
         # Inbound attachment downloads and the per-run outbox, next to the database. Replaced in tests.
         self.attachments = AttachmentStore(files_root(config.db_path), config.lark_cli, config.identity)

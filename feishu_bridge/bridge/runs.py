@@ -236,7 +236,9 @@ class AgentRuns(BridgeCore):
                     else:
                         reason = "服务重启，任务已中止。" + hint
                     offer = retry_action if reason != INTERRUPTED_WILL_RESUME else None
-                    self._finish_quietly(progress, reason, "stopped", notify, offer)
+                    # The requester stopped it and is watching: no notification; the status card becomes the result.
+                    quiet = task.user_stopped and task.stopped_by == task.sender_id
+                    self._finish_quietly(progress, reason, "stopped", "" if quiet else notify, offer)
                     return "stopped", str(exc) or "stopped"
                 LOGGER.warning("task %s failed: %s", incoming.message_id, exc, exc_info=True)
                 text = f"处理失败：{escape_markdown(str(exc))}" + hint

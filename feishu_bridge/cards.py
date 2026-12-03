@@ -383,6 +383,57 @@ def result_card(
     return card(title, template, elements, summary=f"{title}：{' '.join(text.split())}")
 
 
+PROCESS_ELEMENT_ID = "fb_process"
+
+
+def collapsible_panel(title: str, elements: list[dict[str, Any]], *, element_id: str = PROCESS_ELEMENT_ID) -> dict:
+    """A folded section (Card 2.0 `collapsible_panel`); `title` is plain text, shown with a ▾ on the right."""
+    return {
+        "tag": "collapsible_panel",
+        "element_id": element_id,
+        "expanded": False,
+        "header": {
+            "title": {"tag": "plain_text", "content": " ".join(title.split())},
+            "vertical_align": "center",
+            "icon": {"tag": "standard_icon", "token": "down-small-ccm_outlined", "size": "16px 16px"},
+            "icon_position": "right",
+            "icon_expanded_angle": -180,
+        },
+        "border": {"color": "grey", "corner_radius": "5px"},
+        "vertical_spacing": "8px",
+        "padding": "8px 8px 8px 8px",
+        "elements": elements,
+    }
+
+
+def answer_card(
+    outcome: str,
+    text: str,
+    *,
+    subtitle: str = "",
+    mention_id: str = "",
+    process: str = "",
+    process_title: str = "完整过程",
+    retry_value: dict[str, Any] | None = None,
+    empty: str = "",
+) -> dict:
+    """The one message a run leaves behind: the answer (or failure/stop notice), its folded process, 🔁 重试.
+
+    `text` is bridge Markdown (post flavour); `process` is card Markdown, omitted when empty.
+    """
+    title, template = RESULT_TITLES[outcome]
+    body = card_markdown(text.strip()) or empty or title
+    if mention_id:
+        body = _with_mention(card_mention(mention_id), body)
+    elements = [_markdown(body)]
+    if process.strip():
+        elements.append(collapsible_panel(process_title, [_markdown(process)]))
+    if retry_value is not None:
+        elements.append(button_row(button("🔁 重试", retry_value, "primary_filled")))
+        elements.append(_note("也可回复 @我 /retry"))
+    return card(title, template, elements, subtitle=subtitle, summary=f"{title}：{' '.join(text.split())}")
+
+
 def notice_card(title: str, template: str, note: str) -> dict:
     """A card with just a title and a note; replaces a clicked card whose original content is unknown."""
     return card(title, template, [_note(note)] if note else [], summary=title)

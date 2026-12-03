@@ -104,7 +104,10 @@ class ControlCommands(BridgeCore):
             return
         try:
             text = self._control(incoming, *command)
-            self._reply(incoming.message_id, text)
+            if text:
+                self._reply(incoming.message_id, text)
+            else:  # answered elsewhere (e.g. on the status card): acknowledge the command itself
+                self._add_reaction(incoming.message_id, "OK")
         except Exception as exc:  # noqa: BLE001 - report every failure to the topic
             self._report_failure(incoming, exc)
             return
@@ -180,10 +183,13 @@ class ControlCommands(BridgeCore):
         if not incoming.owner and incoming.sender_id != task.sender_id:
             raise PermissionError("只有 owner 或任务发起人可以 `/stop`")
         task.user_stopped = True
+        task.stopped_by = incoming.sender_id
         task.cancel.set()
         mark_stopping = getattr(task.progress, "mark_stopping", None)
         if callable(mark_stopping):
             mark_stopping()  # "正在停止…" on the status message; its ⏹ button goes away
+        if getattr(task.progress, "card", False) is True:
+            return ""  # the live status card already says so
         return "⏹ 正在停止当前任务…"
 
     def _decide(self, incoming: Incoming, allow: bool, note: str, request_id: str = "") -> str:

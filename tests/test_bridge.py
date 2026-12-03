@@ -131,6 +131,9 @@ class FakeLark:
     def texts(self) -> list[str]:
         return [text for _, text, _ in self.replies]
 
+    def reacted(self) -> list[tuple[str, str]]:
+        return [(message_id, emoji) for message_id, emoji, _ in self.reactions]
+
 
 class FakeBroker:
     """In-memory ApprovalBroker: `ask` blocks the agent until /ok, /no, or close_channel."""
@@ -595,9 +598,8 @@ class BridgeTests(unittest.TestCase):
             self.assertTrue(started.wait(3))
             dispatcher.submit(message("om_other", "另一个话题"))  # waits for the only worker
             dispatcher.submit(message("om_queued", "排队的请求", root_id="om_run"))
-            notice = lark.wait_for_reply("已排队")
-            self.assertIn("前面还有 1 个", notice)
-            self.assertIn("/stop", notice)
+            with lark.changed:  # a ⏳ reaction instead of a notice message
+                self.assertTrue(lark.changed.wait_for(lambda: ("om_queued", "OneSecond") in lark.reacted(), 3))
             dispatcher.submit(message("om_status", "/status", root_id="om_run"))
             status = lark.wait_for_reply("任务：运行中")
             self.assertIn("2 步", status)
@@ -616,15 +618,31 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(bridge.store.message_status("om_run"), "stopped")
         self.assertEqual(bridge.store.message_status("om_queued"), "completed")
         self.assertEqual(bridge.store.message_status("om_other"), "completed")
-        self.assertEqual(sum("已排队" in text for text in lark.texts()), 1)
+        self.assertFalse([text for text in lark.texts() if "已排队" in text])
+        queued = [rid for mid, emoji, rid in lark.reactions if (mid, emoji) == ("om_queued", "OneSecond")]
+        self.assertIn(("om_queued", queued[0]), lark.removed)  # dropped once its turn came
+        self.assertIn(("om_queued", "DONE"), lark.reacted())
 
-    def test_queued_notice_is_skipped_for_known_messages(self) -> None:
+    def test_queued_messages_get_a_reaction_once_and_known_messages_none(self) -> None:
         bridge, _, lark = make_bridge(make_config(self.folder))
         bridge.notify_queued(message("om_new", "请求"), 2)
-        self.assertEqual(lark.replies[-1][1:], (bridge_notice(2), "queued-om_new"))
+        bridge.notify_queued(message("om_new", "请求"), 2)  # redelivered
+        self.assertEqual(lark.reacted(), [("om_new", "OneSecond")])
         bridge.store.claim_message("om_seen")
         bridge.notify_queued(message("om_seen", "请求"), 1)
-        self.assertEqual(len(lark.replies), 1)
+        self.assertEqual(lark.reacted(), [("om_new", "OneSecond")])
+        self.assertEqual(lark.replies, [])
+
+    def test_queued_notice_is_the_fallback_when_reactions_fail(self) -> None:
+        bridge, _, lark = make_bridge(make_config(self.folder))
+
+        def refuse(message_id, emoji_type):
+            raise RuntimeError("no reactions")
+
+        lark.add_reaction = refuse
+        with self.assertLogs("feishu_bridge.bridge.core", "WARNING"):
+            bridge.notify_queued(message("om_new", "请求"), 2)
+        self.assertEqual(lark.replies[-1][1:], (bridge_notice(2), "queued-om_new"))
 
     def test_approval_flow_with_ok_and_no(self) -> None:
         broker = FakeBroker()
