@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "feishu-agent-bridge"
-version = "0.4.0"
+version = "0.5.0"
 description = "Drive coding agents (Claude Code, Codex, Cursor Agent) on your workstation from Feishu topic groups."
 requires-python = ">=3.10"
 readme = "README.md"

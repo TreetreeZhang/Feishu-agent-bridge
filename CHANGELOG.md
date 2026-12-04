@@ -1,12 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.5.0
 
 ### Added
 
 - Every answer, failure and stop notice ends with a small "本地继续" line: the terminal command that continues the
-  topic's session (e.g. `cd ~/repo && claude --resume <id>`), also in the Markdown replies of long answers. Left out
-  before the session exists and when a restart will continue the run itself.
+  topic's session (`cd <folder> && claude --resume <id>`, or the Codex/Cursor equivalent), also at the end of long
+  answers sent as Markdown. Left out before the session exists and when a restart will continue the run itself.
 - Folder bindings reload while the service runs: groups added by `feishu-bridge add` and hand edits to `folders`
   (new or removed folders, `allowed_senders`, `approvals`) take effect within seconds, without a restart. An invalid
   file keeps the current bindings and logs a warning; other settings still need a restart.
