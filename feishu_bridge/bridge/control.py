@@ -226,10 +226,11 @@ class ControlCommands(BridgeCore):
                 raise ValueError(f"{code_span(self._show_path(folder))} 已经接入过了{here}")
         name = parts[1].strip() if len(parts) == 2 else f"Agent · {folder.name}"
         chat_id = self.project_creator(folder, name, incoming.sender_id)
-        with self.config_lock:
-            self.config = replace(
-                self.config, bindings=(*self.config.bindings, FolderBinding(folder, chat_id, frozenset()))
-            )
+        with self.config_lock:  # a reload of the file project_creator just wrote may have added it already
+            if all(binding.chat_id != chat_id for binding in self.config.bindings):
+                self.config = replace(
+                    self.config, bindings=(*self.config.bindings, FolderBinding(folder, chat_id, frozenset()))
+                )
         LOGGER.info("project added from Feishu: %s -> %s", folder, chat_id)
         self._welcome(chat_id, folder)
         return (

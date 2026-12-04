@@ -19,6 +19,7 @@ from feishu_bridge.runners.base import (
     RunRequest,
     TransientAgentError,
 )
+from feishu_bridge.setup import write_config
 from feishu_bridge.store import Session, Store
 
 BUILTINS = tuple(AgentProfile(agent, agent) for agent in ("claude", "codex", "cursor"))
@@ -1099,6 +1100,78 @@ class NewProjectTests(unittest.TestCase):
         self.assertIn("bound", listing)
         self.assertIn("fresh", listing)
         self.assertIn("只有主人", self.control("om_list2", "/projects", sender_id="ou_other"))
+
+
+class ConfigReloadTests(unittest.TestCase):
+    """Folders written to the config file (feishu-bridge add, hand edits) take effect without a restart."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.bound = Path(temp.name) / "bound"
+        self.fresh = Path(temp.name) / "fresh"
+        self.bound.mkdir()
+        self.fresh.mkdir()
+        self.config_path = Path(temp.name) / "config.json"
+        self.write({"path": str(self.bound), "chat_id": "oc_chat"})
+        config = make_config(self.bound, db_path=Path(temp.name) / "bridge.sqlite3")
+        self.bridge, self.runners, self.lark = make_bridge(config)
+        self.bridge.watch_config(self.config_path)
+        self.bridge.config_check_seconds = 0
+
+    def write(self, *folders, extra=""):
+        write_config(self.config_path, {"folders": list(folders), "note": extra})
+
+    def test_added_folder_is_routed_without_restart(self):
+        self.bridge.handle_event(message("om_before", "看看 README", chat_id="oc_new"))
+        self.assertEqual(self.runners["codex"].requests, [])
+        self.write({"path": str(self.bound), "chat_id": "oc_chat"}, {"path": str(self.fresh), "chat_id": "oc_new"})
+        self.bridge.handle_event(message("om_after", "看看 README", chat_id="oc_new"))
+        self.assertEqual(self.runners["codex"].requests[-1].folder, self.fresh)
+        self.assertEqual(self.bridge.binding_for("oc_chat").path, self.bound)
+
+    def test_removed_folder_and_allowed_senders_follow_the_file(self):
+        self.write({"path": str(self.bound), "chat_id": "oc_chat", "allowed_senders": ["ou_other"]})
+        self.assertFalse(self.bridge.accepts(message("om_1", "hi")))
+        self.assertTrue(self.bridge.accepts(message("om_2", "hi", sender_id="ou_other")))
+        self.write({"path": str(self.fresh), "chat_id": "oc_new"})
+        self.assertIsNone(self.bridge.binding_for("oc_chat"))
+        self.assertEqual(self.bridge.binding_for("oc_new").path, self.fresh)
+
+    def test_invalid_file_keeps_bindings_until_fixed(self):
+        self.config_path.write_text("{not json", encoding="utf-8")
+        with self.assertLogs("feishu_bridge.bridge.core", "WARNING"):
+            self.assertEqual(self.bridge.binding_for("oc_chat").path, self.bound)
+        self.write({"path": str(self.bound / "missing"), "chat_id": "oc_chat"})
+        with self.assertLogs("feishu_bridge.bridge.core", "WARNING"):
+            self.assertEqual(self.bridge.binding_for("oc_chat").path, self.bound)
+        self.write({"path": str(self.fresh), "chat_id": "oc_chat"})
+        self.assertEqual(self.bridge.binding_for("oc_chat").path, self.fresh)
+
+    def test_file_is_checked_at_most_every_interval(self):
+        self.bridge.config_check_seconds = 3600
+        self.bridge.binding_for("oc_chat")  # the first look starts the interval
+        self.write({"path": str(self.bound), "chat_id": "oc_chat"}, {"path": str(self.fresh), "chat_id": "oc_new"})
+        self.assertIsNone(self.bridge.binding_for("oc_new"))
+        self.bridge.config_checked = float("-inf")
+        self.assertEqual(self.bridge.binding_for("oc_new").path, self.fresh)
+
+    def test_new_project_does_not_duplicate_a_binding_the_reload_added(self):
+        def creator(folder, name, owner):
+            # like project_creator: write the file; another thread's message reloads it before /new updates memory
+            self.write({"path": str(self.bound), "chat_id": "oc_chat"}, {"path": str(folder), "chat_id": "oc_new"})
+            self.bridge.refresh_bindings()
+            return "oc_new"
+
+        self.bridge.project_creator = creator
+        self.lark.send = lambda chat_id, text, key: "om_welcome"
+        self.bridge.handle_control(message("om_new", f"/new {self.fresh}"))
+        self.assertEqual([binding.chat_id for binding in self.bridge.config.bindings], ["oc_chat", "oc_new"])
+
+    def test_without_a_config_path_nothing_is_read(self):
+        self.bridge.config_path = None
+        self.write({"path": str(self.fresh), "chat_id": "oc_new"})
+        self.assertIsNone(self.bridge.binding_for("oc_new"))
 
 
 if __name__ == "__main__":

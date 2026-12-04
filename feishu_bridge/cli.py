@@ -202,7 +202,9 @@ def command_run(args: argparse.Namespace, env: Env) -> int:
             try:
                 messenger = lark.SubprocessLark(config.lark_cli, config.identity)
                 bridge = Bridge(config, store, build_runners(config), messenger, approvals=broker)
-                bridge.project_creator = project_creator(config, Path(args.config).expanduser().resolve(), env)
+                config_path = Path(args.config).expanduser().resolve()
+                bridge.project_creator = project_creator(config, config_path, env)
+                bridge.watch_config(config_path)  # groups added by `feishu-bridge add` work without a restart
                 LOGGER.info(
                     "bridge 启动：%d 个文件夹，默认 profile %s，主人 %d 人，沙箱%s",
                     len(config.bindings),
@@ -530,7 +532,7 @@ def command_add(args: argparse.Namespace, env: Env) -> int:
         raise CliError(f"写配置失败（群已建好，可用 --chat-id {chat_id} 重试）：{exc}") from None
     env.out(f"✓ 已写入 {config_path}：{entry['path']} → {chat_id}")
     env.out("下一步：在群里 @机器人 发消息即可。")
-    env.out("需要后台运行：feishu-bridge install-service（服务已在运行时会重启并加载新配置）")
+    env.out("需要后台运行：feishu-bridge install-service（服务已在运行时几秒内自动加载新群，不用重启）")
     return 0
 
 

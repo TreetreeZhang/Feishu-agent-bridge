@@ -274,6 +274,11 @@ def unknown_keys(raw: dict) -> list[str]:
     return unknown
 
 
+def load_bindings(path: str | Path) -> tuple[FolderBinding, ...]:
+    """Only the folders[] of the config file (what a running bridge re-reads when the file changes)."""
+    return _parse_bindings(read_raw_config(path))
+
+
 def read_raw_config(path: str | Path) -> dict:
     config_path = _expand_path(str(path))
     raw = json.loads(config_path.read_text(encoding="utf-8"))

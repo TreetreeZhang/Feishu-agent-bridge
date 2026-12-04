@@ -7,12 +7,12 @@ import threading
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from feishu_bridge.attachments import Attachment, AttachmentStore, files_root
-from feishu_bridge.config import AgentProfile, BridgeConfig, FolderBinding
+from feishu_bridge.config import AgentProfile, BridgeConfig, FolderBinding, load_bindings
 from feishu_bridge.lark import MAX_MESSAGE_CHARS, LarkMessenger, ProgressReply, escape_markdown, split_text
 from feishu_bridge.runners.base import AgentRunner
 from feishu_bridge.store import Session, Store
@@ -25,6 +25,8 @@ LOGGER = logging.getLogger(__name__)
 
 # messages.status for each outcome of a queued message.
 MESSAGE_STATUS = {"done": "completed", "failed": "failed", "stopped": "stopped"}
+
+CONFIG_CHECK_SECONDS = 2.0  # how often binding_for looks whether the config file changed
 
 
 @dataclass(frozen=True)
@@ -97,6 +99,11 @@ class BridgeCore:
         # Set by the CLI: (folder, group name, owner open_id) -> chat_id; creates the group and saves the config.
         self.project_creator: Callable[[Path, str, str], str] | None = None
         self.config_lock = threading.Lock()
+        # Set by the CLI (watch_config): the config file whose folders[] are re-read when it changes.
+        self.config_path: Path | None = None
+        self.config_stamp: tuple[int, int, int] | None = None
+        self.config_checked = float("-inf")
+        self.config_check_seconds = CONFIG_CHECK_SECONDS
         self.mirror = SessionMirror(self)
         # Live local Claude sessions by id (`claude agents --json`); None when unknown. Replaced in tests.
         self.claude_agents: Callable[[], dict[str, dict] | None] = lambda: claude_live_sessions(self.config.claude_cli)
@@ -109,7 +116,56 @@ class BridgeCore:
         # Inbound attachment downloads and the per-run outbox, next to the database. Replaced in tests.
         self.attachments = AttachmentStore(files_root(config.db_path), config.lark_cli, config.identity)
 
+    def watch_config(self, path: Path) -> None:
+        """Re-read the folder bindings from `path` whenever it changes (see refresh_bindings)."""
+        self.config_path = path
+        self.config_stamp = _file_stamp(path)
+
+    def refresh_bindings(self) -> None:
+        """Adopt the config file's folders[] if the file changed since the last look.
+
+        Covers groups added by `feishu-bridge add` or edited by hand: new and removed folders, allowed_senders and
+        the approvals switch. Other settings still need a restart. An invalid file keeps the current bindings until
+        it changes again. Looks at the file at most every `config_check_seconds`.
+        """
+        path = self.config_path
+        if path is None:
+            return
+        with self.config_lock:
+            now = time.monotonic()
+            if now - self.config_checked < self.config_check_seconds:
+                return
+            self.config_checked = now
+            stamp = _file_stamp(path)
+            if stamp is None or stamp == self.config_stamp:
+                return
+            self.config_stamp = stamp
+            try:
+                bindings = load_bindings(path)
+            except (OSError, ValueError) as exc:
+                LOGGER.warning("config file changed but is invalid, keeping the current folders: %s", exc)
+                return
+            old = self.config.bindings
+            if bindings == old:
+                return
+            self.config = replace(self.config, bindings=bindings)
+        before = {binding.chat_id: binding for binding in old}
+        after = {binding.chat_id: binding for binding in bindings}
+        for chat_id, binding in after.items():
+            if chat_id not in before:
+                LOGGER.info("config reloaded: added %s -> %s", binding.path, chat_id)
+            elif binding != before[chat_id]:
+                LOGGER.info("config reloaded: changed %s -> %s", binding.path, chat_id)
+        for chat_id, binding in before.items():
+            if chat_id not in after:
+                LOGGER.info("config reloaded: removed %s -> %s", binding.path, chat_id)
+        if self.approvals is None and any(
+            self.config.approvals if binding.approvals is None else binding.approvals for binding in bindings
+        ):
+            LOGGER.warning("approvals are on for a folder but the approval service did not start; restart the bridge")
+
     def binding_for(self, chat_id: str) -> FolderBinding | None:
+        self.refresh_bindings()
         for binding in self.config.bindings:
             if binding.chat_id == chat_id:
                 return binding
@@ -192,3 +248,12 @@ class BridgeCore:
                 if not self.lock_users[key]:
                     del self.lock_users[key]
                     del self.locks[key]
+
+
+def _file_stamp(path: Path) -> tuple[int, int, int] | None:
+    """(inode, mtime, size) of `path`, or None when it cannot be read; an atomic rewrite changes the inode."""
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return stat.st_ino, stat.st_mtime_ns, stat.st_size

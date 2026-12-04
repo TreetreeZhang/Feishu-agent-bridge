@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+
+- Folder bindings reload while the service runs: groups added by `feishu-bridge add` and hand edits to `folders`
+  (new or removed folders, `allowed_senders`, `approvals`) take effect within seconds, without a restart. An invalid
+  file keeps the current bindings and logs a warning; other settings still need a restart.
+
 ### Changed
 
 - One card per request (card mode): the answer goes out as a card that mentions the requester, with the run's whole

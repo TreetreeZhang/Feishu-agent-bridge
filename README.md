@@ -32,6 +32,7 @@ feishu-bridge install-service            # 安装并启动 systemd 用户服务
 **之后接入新项目不用再回终端**：在任意已接入的群（建议留一个群专门做管理）里发
 `@机器人 /new ~/projects/other-repo`，或只写项目名 `@机器人 /new other-repo`（在已接入项目的上级目录里找），
 机器人会建好话题群、拉你进群、写入配置，新群立即可用，不用重启服务。
+服务运行时在终端执行 `feishu-bridge add` 也一样，几秒内自动生效。
 
 飞书应用需要机器人能力，订阅 `im.message.receive_v1`（长连接），并具备群内收发消息、编辑消息、
 添加表情的权限。应用权限和发布范围由租户管理员配置。
@@ -130,6 +131,10 @@ feishu-bridge install-service            # 安装并启动 systemd 用户服务
 | `claude_cli` / `codex_cli` / `cursor_cli` / `lark_cli` | 命令名 | CLI 路径；systemd 下找不到时填绝对路径 |
 | `disable_agent_sandbox` | `"auto"` | 是否跳过 Codex/Cursor 的 bwrap 沙箱；`auto` 按本机探测结果决定 |
 | `bot_open_id` | 自动探测 | 机器人 open_id |
+
+服务运行时改了配置文件里的 `folders`（`feishu-bridge add` 新加的群、手动增删目录、`allowed_senders`、
+`approvals`），几秒内自动生效，不用重启；文件写错时保留原来的绑定，日志里有警告。其他配置项改了要重启服务；
+原来所有目录都没开审批、现在第一次打开时，也要重启一次才会启动审批服务。
 
 自定义 profile 用来固定某个 agent 和模型组合，名字与内置 profile 相同时覆盖内置：
 
