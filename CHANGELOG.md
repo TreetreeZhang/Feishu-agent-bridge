@@ -13,10 +13,10 @@
 
 ### Changed
 
-- One card per request (card mode): the answer goes out as a card that mentions the requester, with the run's whole
-  process (each narration and every step, in order) in a folded "完整过程" section; the live status card is then
-  recalled (collapsed instead if recalling fails). Answers over ~5800 characters, or a card Feishu refuses, keep the
-  Markdown reply and the collapsed status card.
+- Card mode keeps the run's whole process (each narration and every step, in order) on the status card: when the run
+  ends it becomes "✅ 完成" (or ❌/⏹) with the totals and a folded "完整过程" section. The answer follows as a new
+  card without a header that mentions the requester; nothing is recalled. Answers over ~5800 characters, or a card
+  Feishu refuses, go out as Markdown replies instead.
 - Stopping your own run sends nothing new: the status card turns into "⏹ 已停止" with 🔁 重试. A stop by someone else
   still notifies the requester. A typed `/stop` gets an OK reaction instead of "正在停止…" when the status is a card.
 - Consecutive steps of one kind share a row on the status message ("读取 ×5: a.py, b.py, c.py 等 5 个"); the

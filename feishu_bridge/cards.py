@@ -291,14 +291,21 @@ def button_row(*buttons: dict[str, Any]) -> dict[str, Any]:
 
 
 def card(title: str, template: str, elements: list[dict[str, Any]], *, subtitle: str = "", summary: str = "") -> dict:
-    """A shared (update_multi) Card 2.0 message that cannot be forwarded (forwarded copies would keep buttons)."""
+    """A shared (update_multi) Card 2.0 message that cannot be forwarded (forwarded copies would keep buttons).
+
+    An empty `title` leaves out the header (`template` and `subtitle` then go unused).
+    """
     config: dict[str, Any] = {"update_multi": True, "enable_forward": False, "width_mode": "default"}
     if summary:
         config["summary"] = {"content": " ".join(summary.split())[:100]}
-    header: dict[str, Any] = {"title": {"tag": "plain_text", "content": title}, "template": template}
-    if subtitle:
-        header["subtitle"] = {"tag": "plain_text", "content": " ".join(subtitle.split())}
-    return {"schema": "2.0", "config": config, "header": header, "body": {"elements": elements}}
+    value: dict[str, Any] = {"schema": "2.0", "config": config}
+    if title:
+        header: dict[str, Any] = {"title": {"tag": "plain_text", "content": title}, "template": template}
+        if subtitle:
+            header["subtitle"] = {"tag": "plain_text", "content": " ".join(subtitle.split())}
+        value["header"] = header
+    value["body"] = {"elements": elements}
+    return value
 
 
 def card_json(value: dict[str, Any]) -> str:
@@ -353,10 +360,22 @@ STATUS_TEMPLATES = {"": "blue", "done": "green", "failed": "red", "stopped": "gr
 
 
 def status_card(
-    title: str, subtitle: str, body: str, *, outcome: str = "", stop_value: dict[str, Any] | None = None
+    title: str,
+    subtitle: str,
+    body: str,
+    *,
+    outcome: str = "",
+    stop_value: dict[str, Any] | None = None,
+    process: str = "",
+    process_title: str = "完整过程",
 ) -> dict:
-    """Live status of one run; `body` is card Markdown. A ⏹ button while running when `stop_value` is set."""
+    """Live status of one run; `body` is card Markdown. A ⏹ button while running when `stop_value` is set.
+
+    A finished run's card keeps its whole `process` (card Markdown) in a folded section.
+    """
     elements = [_markdown(body)] if body.strip() else []
+    if process.strip():
+        elements.append(collapsible_panel(process_title, [_markdown(process)]))
     if stop_value is not None and not outcome:
         elements.append(button_row(button("⏹ 停止", stop_value, "danger")))
         elements.append(_note("也可 @我 /stop"))  # still usable if clicks never arrive
@@ -429,11 +448,13 @@ def answer_card(
     retry_value: dict[str, Any] | None = None,
     empty: str = "",
     resume: str = "",
+    header: bool = True,
 ) -> dict:
-    """The one message a run leaves behind: the answer (or failure/stop notice), folded process, 本地继续, 🔁 重试.
+    """A run's result: the answer (or failure/stop notice), folded process, 本地继续, 🔁 重试.
 
     `text` is bridge Markdown (post flavour); `process` is card Markdown, omitted when empty; `resume` is the
-    terminal command that continues the session.
+    terminal command that continues the session. Without `header` it reads like a reply under the status card,
+    which shows the outcome; the notification preview still starts with it.
     """
     title, template = RESULT_TITLES[outcome]
     body = card_markdown(text.strip()) or empty or title
@@ -447,7 +468,8 @@ def answer_card(
     if retry_value is not None:
         elements.append(button_row(button("🔁 重试", retry_value, "primary_filled")))
         elements.append(_note("也可回复 @我 /retry"))
-    return card(title, template, elements, subtitle=subtitle, summary=f"{title}：{' '.join(text.split())}")
+    summary = f"{title}：{' '.join(text.split())}"
+    return card(title if header else "", template, elements, subtitle=subtitle, summary=summary)
 
 
 def notice_card(title: str, template: str, note: str) -> dict:

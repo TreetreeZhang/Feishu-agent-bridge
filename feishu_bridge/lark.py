@@ -54,8 +54,6 @@ class CardMessenger(Protocol):
 
     def update_card(self, message_id: str, card: dict[str, Any]) -> None: ...
 
-    def delete_message(self, message_id: str) -> None: ...
-
 
 class LarkError(RuntimeError):
     """A lark-cli call failed; `code` is the Feishu error code when one was reported."""
@@ -263,13 +261,6 @@ class SubprocessLark:
         """Replace a card the bot sent (PATCH); the card must keep `config.update_multi: true`."""
         data = json.dumps({"content": _card_json(card)}, ensure_ascii=False)
         self._run(["im", "messages", "patch", "--message-id", message_id, f"--data={data}"])
-
-    def delete_message(self, message_id: str) -> None:
-        """Recall a message the bot sent (DELETE /im/v1/messages/:id); the topic shows that it was recalled.
-
-        lark-cli treats this as a high-risk write and refuses it without `--yes`.
-        """
-        self._run(["im", "messages", "delete", "--params", json.dumps({"message_id": message_id}), "--yes"])
 
     def add_reaction(self, message_id: str, emoji_type: str) -> str:
         data = self._run(
@@ -556,6 +547,7 @@ class ProgressReply:
         self.card = False  # the status message is an interactive card
         self.backoff = 1.0
         self.finished = False
+        self.collapsed = False  # the status message got its final form
         signature, self.sent = self._snapshot()
         self.sent_signature = signature
         self.last_edit = self.started
@@ -669,23 +661,27 @@ class ProgressReply:
                 blocks.append(self._live_text())
         return signature, "\n\n".join(blocks)
 
-    def _status_card(self, outcome: str = "", summary: str = "") -> dict[str, Any]:
-        """The status card; caller holds the lock. The final card (outcome set) keeps only the steps."""
+    def _status_card(self) -> dict[str, Any]:
+        """The live status card; caller holds the lock."""
         cards = _cards()
         blocks = []
-        if self.state_line and not outcome:
+        if self.state_line:
             blocks.append(f"> {cards.escape_card_text(self.state_line)}")
         if self.steps:
             blocks.append(self._steps_block())
-        if self.latest.strip() and not outcome:
+        if self.latest.strip():
             blocks.append(cards.card_markdown(self._live_text()))
         stop_value = None if self.stopping else self.stop_action
-        return cards.status_card(
-            OUTCOMES[outcome] if outcome else "⏳ 运行中",
-            self._subtitle(summary),
-            "\n\n".join(blocks),
-            outcome=outcome,
-            stop_value=stop_value,
+        return cards.status_card("⏳ 运行中", self._subtitle(), "\n\n".join(blocks), stop_value=stop_value)
+
+    def _final_status_card(self, outcome: str, summary: str, answer: str) -> dict[str, Any]:
+        """The status card of a finished run: outcome, totals and the whole process folded; caller holds the lock."""
+        cards = _cards()
+        return self._fit_process(
+            answer,
+            lambda process, title: cards.status_card(
+                OUTCOMES[outcome], self._subtitle(summary), "", outcome=outcome, process=process, process_title=title
+            ),
         )
 
     def _answer_card(
@@ -697,25 +693,36 @@ class ProgressReply:
         retry_action: dict[str, Any] | None,
         resume: str = "",
     ) -> dict[str, Any]:
-        """The result card with the folded process, trimmed from the start to fit; caller holds the lock."""
+        """The status card turned into the result, with the folded process; caller holds the lock."""
         cards = _cards()
-        entries = list(self.timeline)
-        if entries and entries[-1][0] == "text" and _same_text(entries[-1][1], body):
-            entries.pop()  # the last narration is the answer itself
-        dropped = self.timeline_dropped
-        title = f"完整过程 · {self.step_count} 步" if self.step_count else "完整过程"
-        while True:
-            card = cards.answer_card(
+        return self._fit_process(
+            body,
+            lambda process, title: cards.answer_card(
                 outcome,
                 body,
                 subtitle=self._subtitle(summary),
                 mention_id=mention_id,
-                process=self._process_markdown(entries, dropped),
+                process=process,
                 process_title=title,
                 retry_value=retry_action,
                 empty=EMPTY_ANSWER if outcome == "done" else "",
                 resume=resume,
-            )
+            ),
+        )
+
+    def _fit_process(self, answer: str, build: Callable[[str, str], dict[str, Any]]) -> dict[str, Any]:
+        """build(process Markdown, panel title), dropping the oldest entries until the card fits.
+
+        The last narration is left out when it is the answer itself (shown on its own).
+        """
+        cards = _cards()
+        entries = list(self.timeline)
+        if entries and entries[-1][0] == "text" and _same_text(entries[-1][1], answer):
+            entries.pop()
+        dropped = self.timeline_dropped
+        title = f"完整过程 · {self.step_count} 步" if self.step_count else "完整过程"
+        while True:
+            card = build(self._process_markdown(entries, dropped), title)
             if not entries or len(cards.card_json(card).encode("utf-8")) <= self.CARD_MAX_BYTES:
                 return card
             cut = max(1, len(entries) // 4)
@@ -822,7 +829,7 @@ class ProgressReply:
         offer = retry_action if outcome in {"failed", "stopped"} else None
         if self.card and self._finish_card(body, outcome, summary, mention, offer, resume):
             return
-        self._collapse_status(outcome, summary)
+        self._collapse_status(outcome, summary, body)
         if offer is not None:
             if self._send_result_card(body, outcome, mention, offer, resume):
                 return
@@ -854,14 +861,18 @@ class ProgressReply:
         retry_action: dict[str, Any] | None,
         resume: str = "",
     ) -> bool:
-        """Card mode: leave one card with the result and its folded process; False to use Markdown instead."""
+        """Card mode: the status card keeps the process, the result follows as a new card; False for Markdown.
+
+        Only a new message notifies the requester, so the result is never just an edit of the status card,
+        except when nobody needs notifying (the requester pressed ⏹): then the status card becomes the result.
+        """
         if len(body) > MAX_MESSAGE_CHARS - 200:
-            return False  # long answers stay splittable Markdown; the status card keeps the steps
+            return False  # long answers stay splittable Markdown below the finished status card
         match = _MENTION_ID.search(mention or "")
-        with self.lock:
-            card = self._answer_card(body, outcome, summary, match.group(1) if match else "", retry_action, resume)
+        mention_id = match.group(1) if match else ""
         if not mention and self.editable:
-            # Nobody to notify (the requester pressed ⏹): the status card becomes the result in place.
+            with self.lock:
+                card = self._answer_card(body, outcome, summary, mention_id, retry_action, resume)
             try:
                 self._apply(card)
             except Exception as exc:  # noqa: BLE001 - a new card below carries the same content
@@ -869,34 +880,39 @@ class ProgressReply:
             else:
                 self.sent = card
                 return True
+        if self.editable:
+            self._collapse_status(outcome, summary, body)
+            card = _cards().answer_card(
+                outcome,
+                body,
+                mention_id=mention_id,
+                retry_value=retry_action,
+                empty=EMPTY_ANSWER if outcome == "done" else "",
+                resume=resume,
+                header=False,  # the status card right above shows the outcome and totals
+            )
+        else:  # Feishu refuses edits to the status card: the result card carries outcome and process itself
+            with self.lock:
+                card = self._answer_card(body, outcome, summary, mention_id, retry_action, resume)
         try:
             self.lark.reply_card(self.source_id, card, f"final-{self.source_id}-0")  # type: ignore[attr-defined]
         except Exception as exc:  # noqa: BLE001 - the Markdown path carries the same text
             LOGGER.warning("answer card failed for %s (%s); sending Markdown instead", self.source_id, exc)
             return False
-        self._retract_status(outcome, summary)
         return True
 
-    def _retract_status(self, outcome: str, summary: str) -> None:
-        """The result card carries everything: recall the status card, or collapse it when that fails."""
-        delete = getattr(self.lark, "delete_message", None)
-        if callable(delete):
-            try:
-                delete(self.message_id)
-                self.editable = False
-                return
-            except Exception as exc:  # noqa: BLE001 - a collapsed status card is the fallback
-                LOGGER.warning("could not recall status message %s: %s", self.message_id, exc)
-        self._collapse_status(outcome, summary)
+    def _collapse_status(self, outcome: str, summary: str, answer: str = "") -> None:
+        """Finish the status message: a card keeps the whole process folded, text the latest steps.
 
-    def _collapse_status(self, outcome: str, summary: str) -> None:
-        """The status message as one line plus the latest steps (the Markdown path and fallbacks)."""
-        if not self.editable:
+        Runs once; `answer` is left out of the process (it follows as its own reply).
+        """
+        if not self.editable or self.collapsed:
             return
+        self.collapsed = True
         final_status: str | dict[str, Any]
         with self.lock:
             if self.card:
-                final_status = self._status_card(outcome, summary)
+                final_status = self._final_status_card(outcome, summary, answer)
             else:
                 blocks = [self._header(outcome, summary)]
                 if self.steps:

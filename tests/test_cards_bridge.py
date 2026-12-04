@@ -36,6 +36,13 @@ from feishu_bridge.config import FolderBinding
 from feishu_bridge.runners.base import AgentCancelled
 
 
+def card_title(card):
+    """The header title; for a headerless result card the outcome its notification preview starts with."""
+    if "header" in card:
+        return card["header"]["title"]["content"]
+    return card["config"]["summary"]["content"].split("：", 1)[0]
+
+
 class CardLark(FakeLark):
     """FakeLark that can also send and update cards."""
 
@@ -43,7 +50,6 @@ class CardLark(FakeLark):
         super().__init__()
         self.cards = []  # (reply_to, card, key, message_id)
         self.updates = []  # (message_id, card)
-        self.deleted = []
 
     def reply_card(self, message_id, card, idempotency_key):
         card_id = f"om_card{len(self.cards) + 1}"
@@ -53,20 +59,17 @@ class CardLark(FakeLark):
     def update_card(self, message_id, card):
         self._record(self.updates, (message_id, card))
 
-    def delete_message(self, message_id):
-        self._record(self.deleted, message_id)
-
     def wait_for_card(self, title, count=1, timeout=3):
         def match():
             return len(self.find_cards(title)) >= count
 
         with self.changed:
             if not self.changed.wait_for(match, timeout):
-                raise AssertionError(f"no card {title!r}; cards: {[c[1]['header'] for c in self.cards]}")
+                raise AssertionError(f"no card {title!r}; cards: {[card_title(c[1]) for c in self.cards]}")
         return self.find_cards(title)[-1]
 
     def find_cards(self, title):
-        return [item for item in self.cards if item[1]["header"]["title"]["content"] == title]
+        return [item for item in self.cards if card_title(item[1]) == title]
 
     def updated(self, card_id):
         return [card for message_id, card in self.updates if message_id == card_id]
@@ -180,7 +183,6 @@ class StopAndRetryButtonTests(CardBridgeTestCase):
         self.assertIn("已停止。", text_of(final))
         self.assertNotIn("<at id=", text_of(final))
         self.assertEqual(len(lark.cards), 1)
-        self.assertEqual(lark.deleted, [])
         self.assertFalse([text for text in lark.texts() if "/retry" in text])
 
     def test_stop_by_someone_else_notifies_the_sender_and_typed_stop_needs_no_reply(self) -> None:
@@ -206,7 +208,10 @@ class StopAndRetryButtonTests(CardBridgeTestCase):
         self.assertEqual(key, "final-om_root-0")
         self.assertIn("<at id=ou_user></at> 已停止。", text_of(notice))
         self.assertEqual(buttons(notice), [action_value("retry", "om_root")])
-        self.assertEqual(lark.deleted, [status_id])
+        # The status card stays, finished, with the process; the notice above is a new card (it notifies).
+        final = lark.updated(status_id)[-1]
+        self.assertEqual(final["header"]["title"]["content"], "⏹ 已停止")
+        self.assertEqual(buttons(final), [])
 
     def test_retry_button_reruns_the_request_for_its_sender_only(self) -> None:
         runner = FakeRunner("codex", [RuntimeError("boom")])
@@ -230,7 +235,7 @@ class StopAndRetryButtonTests(CardBridgeTestCase):
         self.assertIn("已重试", text_of(retired))
         self.assertIn("处理失败：boom", text_of(retired))  # the card keeps its content
         self.assertEqual(lark.cards[-1][0], failed_id)  # the answer goes to the thread via the card
-        self.assertEqual(lark.cards[-1][1]["header"]["title"]["content"], "✅ 完成")
+        self.assertEqual(card_title(lark.cards[-1][1]), "✅ 完成")
         self.assertIsNone(bridge.store.get_pending_request("oc_chat:om_root"))
 
         bridge.handle_card_action(click(retry, failed_id, event_id="ev_2", card=failed))  # redelivered
