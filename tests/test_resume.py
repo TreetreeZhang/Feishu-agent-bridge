@@ -348,6 +348,7 @@ class RestartTests(unittest.TestCase):
         first, lark = self.interrupt()
         self.assertIn(INTERRUPTED_WILL_RESUME, lark.replies[-1][1])
         self.assertNotIn("/retry", lark.replies[-1][1])
+        self.assertNotIn("本地继续", lark.replies[-1][1])  # the restart continues it; no local copy
         self.assertEqual(first.store.message_status("om_root"), "stopped")
         [run] = first.store.unfinished_runs()
         self.assertEqual((run.state, run.thread_id, run.prompt), ("interrupted", "thread-1", "修复测试"))
@@ -361,7 +362,8 @@ class RestartTests(unittest.TestCase):
         self.assertIn(RESUME_PROMPT.format(prompt="修复测试"), request.prompt)
         # Everything of the continuation threads under the ▶️ notice (reply-1), not the original message.
         self.assertEqual({target for target, _, _ in lark.replies[1:]}, {"reply-1"})
-        self.assertIn(("reply-1", f"{OWNER_MENTION} resumed", "final-reply-1-0"), lark.replies)
+        resume = f"本地继续：`cd {self.folder} && codex --resume thread-1`"
+        self.assertIn(("reply-1", f"{OWNER_MENTION} resumed\n\n{resume}", "final-reply-1-0"), lark.replies)
         self.assertEqual(
             [(target, emoji) for target, emoji, _ in lark.reactions], [("om_root", "OnIt"), ("om_root", "DONE")]
         )

@@ -311,7 +311,9 @@ class BridgeTests(unittest.TestCase):
         self.assertIn("codex", status[1])
         self.assertNotIn("默认模型", status[1])
         # The answer is a new reply (Feishu notifies) that mentions the sender.
-        self.assertEqual(lark.replies[-1][1:], (f"{OWNER_MENTION} started", "final-om_root-0"))
+        # Below it, the terminal command that continues the session.
+        resume = f"本地继续：`cd {self.folder} && codex --resume codex-thread-1`"
+        self.assertEqual(lark.replies[-1][1:], (f"{OWNER_MENTION} started\n\n{resume}", "final-om_root-0"))
         session = bridge.store.get_session("oc_chat:om_root")
         self.assertEqual((session.thread_id, session.agent, session.profile), ("codex-thread-1", "codex", "codex"))
         self.assertEqual(bridge.store.message_status("om_root"), "completed")
@@ -360,6 +362,22 @@ class BridgeTests(unittest.TestCase):
         release.set()
         worker.join(3)
 
+    def test_failure_offers_the_resume_command_once_the_session_exists(self) -> None:
+        def fail_after_session(request, hooks):
+            hooks.on_session("codex-t9")
+            raise RuntimeError("boom")
+
+        runners = make_runners(codex=FakeRunner("codex", [RuntimeError("early"), fail_after_session]))
+        bridge, _, lark = make_bridge(make_config(self.folder), runners)
+        with self.assertLogs("feishu_bridge.bridge.runs", "WARNING"):
+            bridge.handle_event(message("om_root", "第一次"))
+        self.assertIn("处理失败：early", lark.replies[-1][1])
+        self.assertNotIn("本地继续", lark.replies[-1][1])  # no session yet: nothing to continue
+        with self.assertLogs("feishu_bridge.bridge.runs", "WARNING"):
+            bridge.handle_event(message("om_root2", "第二次", root_id="om_root"))
+        self.assertIn("处理失败：boom", lark.replies[-1][1])
+        self.assertIn(f"本地继续：`cd {self.folder} && codex --resume codex-t9`", lark.replies[-1][1])
+
     def test_thread_messages_resume_same_session(self) -> None:
         bridge, runners, lark = make_bridge(make_config(self.folder))
         bridge.handle_event(message("om_root", "开始"))
@@ -367,7 +385,7 @@ class BridgeTests(unittest.TestCase):
         requests = runners["codex"].requests
         self.assertEqual([request.thread_id for request in requests], ["", "codex-thread-1"])
         self.assertTrue(requests[1].prompt.startswith("继续当前 session"))
-        self.assertEqual(lark.replies[-1][1], f"{OWNER_MENTION} resumed")
+        self.assertEqual(lark.replies[-1][1].split("\n\n")[0], f"{OWNER_MENTION} resumed")
 
     def test_message_without_bot_mention_is_ignored(self) -> None:
         bridge, runners, lark = make_bridge(make_config(self.folder))
@@ -485,7 +503,7 @@ class BridgeTests(unittest.TestCase):
         self.assertTrue(runner.requests[1].prompt.startswith("继续当前 session"))
         self.assertEqual(instances[0].status_log, ["模型繁忙或连接中断，0 秒后自动重试…", ""])
         self.assertEqual(instances[0].finish_log[0][1]["outcome"], "done")
-        self.assertEqual(lark.replies[-1][1], f"{OWNER_MENTION} resumed")
+        self.assertEqual(lark.replies[-1][1].split("\n\n")[0], f"{OWNER_MENTION} resumed")
         self.assertEqual(bridge.store.get_session("oc_chat:om_root").thread_id, "thread-t1")
 
     def test_second_transient_error_fails(self) -> None:

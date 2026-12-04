@@ -69,8 +69,8 @@ feishu-bridge install-service            # 安装并启动 systemd 用户服务
 指令都要 @机器人。`/help`、`/status`、`/stop`、`/ok`、`/no`、`/new`、`/projects`、`/sessions`、`/follow` 会立即处理，
 不会排在正在运行的任务后面。
 
-**回到电脑前继续**：`/status` 会给出类似 `cd ~/projects/my-repo && claude --resume <id>` 的命令，
-在终端执行就能接着同一个 session 工作；反过来，用 `/sessions` + `/follow` 可以把本机会话接到话题里继续，见[在飞书跟踪本地会话](#在飞书跟踪本地会话)。
+**回到电脑前继续**：每次回答（以及失败、停止的结果）底部都有一行“本地继续”，给出类似
+`cd ~/projects/my-repo && claude --resume <id>` 的命令（`/status` 里也有），在终端执行就能接着同一个 session 工作；反过来，用 `/sessions` + `/follow` 可以把本机会话接到话题里继续，见[在飞书跟踪本地会话](#在飞书跟踪本地会话)。
 同一 session 不要两端同时操作。
 
 ## 权限

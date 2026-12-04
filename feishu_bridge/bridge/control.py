@@ -170,9 +170,12 @@ class ControlCommands(BridgeCore):
         return header + "\n\n" + "\n".join(f"- {item}" for item in items)
 
     def _resume_command(self, agent: str, folder: Path, thread_id: str) -> str:
+        """The terminal command that continues `thread_id`; "" before the session exists."""
+        if not thread_id:
+            return ""
         try:
             return self.runner_for(agent).resume_command(folder, thread_id)
-        except Exception:  # noqa: BLE001 - optional detail in /status
+        except Exception:  # noqa: BLE001 - optional detail in /status and under results
             LOGGER.debug("no resume command for %s", agent, exc_info=True)
             return ""
 

@@ -25,7 +25,7 @@ import threading
 from dataclasses import dataclass
 from typing import Any
 
-from feishu_bridge.lark import _FENCE_RE, _fence_states, _with_mention, neutralize_mentions
+from feishu_bridge.lark import _FENCE_RE, _fence_states, _with_mention, code_span, neutralize_mentions
 
 CARD_EVENT_TYPE = "card.action.trigger"
 PAYLOAD_MARK = "fb"  # value key marking buttons of this bridge; its value is the payload version
@@ -34,6 +34,7 @@ ACTIONS = {"ok": "/ok", "no": "/no", "stop": "/stop", "retry": "/retry"}
 QUEUED_ACTIONS = frozenset({"retry"})  # runs an agent: same per-topic FIFO as messages
 ACTIONS_ELEMENT_ID = "fb_actions"  # element_id of the button row, so an update can drop it
 NOTE_ELEMENT_ID = "fb_note"
+RESUME_ELEMENT_ID = "fb_resume"  # the 本地继续 line; kept when a click drops the buttons
 
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _REF_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
@@ -262,6 +263,13 @@ def _note(content: str) -> dict[str, Any]:
     return _markdown(content, size="notation", element_id=NOTE_ELEMENT_ID)
 
 
+def _resume_line(command: str) -> dict[str, Any]:
+    """The terminal command that continues this topic's session, in small type at the bottom of a result."""
+    return _markdown(
+        f"<font color='grey'>本地继续：</font>{code_span(command)}", size="notation", element_id=RESUME_ELEMENT_ID
+    )
+
+
 def button(label: str, value: dict[str, Any], kind: str = "default") -> dict[str, Any]:
     return {
         "tag": "button",
@@ -365,16 +373,20 @@ def result_card(
     mention_id: str = "",
     retry_value: dict[str, Any] | None = None,
     note: str = "",
+    resume: str = "",
 ) -> dict:
     """A failed/stopped result that @-mentions the requester (notifies) and offers 重试.
 
-    `text` is bridge Markdown (post flavour) and is converted with card_markdown(); `note` is card Markdown.
+    `text` is bridge Markdown (post flavour) and is converted with card_markdown(); `note` is card Markdown;
+    `resume` is the terminal command that continues the session.
     """
     title, template = RESULT_TITLES[outcome]
     body = card_markdown(text.strip()) or title
     if mention_id:
         body = _with_mention(card_mention(mention_id), body)
     elements = [_markdown(body)]
+    if resume:
+        elements.append(_resume_line(resume))
     if retry_value is not None:
         elements.append(button_row(button("🔁 重试", retry_value, "primary_filled")))
         note = note or "也可回复 @我 /retry"
@@ -416,10 +428,12 @@ def answer_card(
     process_title: str = "完整过程",
     retry_value: dict[str, Any] | None = None,
     empty: str = "",
+    resume: str = "",
 ) -> dict:
-    """The one message a run leaves behind: the answer (or failure/stop notice), its folded process, 🔁 重试.
+    """The one message a run leaves behind: the answer (or failure/stop notice), folded process, 本地继续, 🔁 重试.
 
-    `text` is bridge Markdown (post flavour); `process` is card Markdown, omitted when empty.
+    `text` is bridge Markdown (post flavour); `process` is card Markdown, omitted when empty; `resume` is the
+    terminal command that continues the session.
     """
     title, template = RESULT_TITLES[outcome]
     body = card_markdown(text.strip()) or empty or title
@@ -428,6 +442,8 @@ def answer_card(
     elements = [_markdown(body)]
     if process.strip():
         elements.append(collapsible_panel(process_title, [_markdown(process)]))
+    if resume:
+        elements.append(_resume_line(resume))
     if retry_value is not None:
         elements.append(button_row(button("🔁 重试", retry_value, "primary_filled")))
         elements.append(_note("也可回复 @我 /retry"))

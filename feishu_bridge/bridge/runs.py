@@ -136,7 +136,8 @@ class AgentRuns(BridgeCore):
                     # Bridge-originated turns already have a progress/final reply in this topic.
                     # Advance the watcher past them to prevent echoing them back.
                     self.mirror.skip_to_end(key)
-            save(result.thread_id or known_thread[0])
+            known_thread[0] = result.thread_id or known_thread[0]
+            save(known_thread[0])
             return result
 
         interrupted = False
@@ -159,6 +160,7 @@ class AgentRuns(BridgeCore):
                 retry_hint=True,
                 on_delivered=on_delivered,
                 on_interrupted=on_interrupted,
+                resume=lambda: self._resume_command(agent, incoming.binding.path, known_thread[0]),
             )
         finally:
             if not interrupted:  # answered, failed or /stop: a restart must not run it again
@@ -197,12 +199,15 @@ class AgentRuns(BridgeCore):
         retry_hint: bool,
         on_delivered: Callable[[], None] | None = None,
         on_interrupted: Callable[[], bool] | None = None,
+        resume: Callable[[], str] | None = None,
     ) -> tuple[str, str]:
         """Run `body` with a live status message, registered for /status and /stop; returns (outcome, error).
 
         `on_delivered` runs once the answer reached Feishu (e.g. to drop the pending /retry request).
         `on_interrupted` runs when a service shutdown (not /stop) ended the run; True means a restart will
         continue it, and the notice says so instead of offering /retry.
+        `resume` gives the terminal command that continues the session ("" before it has one), shown below
+        the result; not when a restart is about to continue the run itself.
         """
         cancel = threading.Event()
         # While button clicks reach the bridge, the status message is a card with ⏹ (and is never edit-capped).
@@ -217,6 +222,14 @@ class AgentRuns(BridgeCore):
         if self.shutting_down.is_set():
             cancel.set()
         notify = mention(incoming.sender_id)
+
+        def local_command() -> str:
+            try:
+                return resume() if resume is not None else ""
+            except Exception:  # noqa: BLE001 - an optional line under the result
+                LOGGER.warning("no resume command for %s", incoming.message_id, exc_info=True)
+                return ""
+
         try:
             try:
                 result = body(task)
@@ -235,17 +248,25 @@ class AgentRuns(BridgeCore):
                         reason = INTERRUPTED_WILL_RESUME
                     else:
                         reason = "服务重启，任务已中止。" + hint
-                    offer = retry_action if reason != INTERRUPTED_WILL_RESUME else None
+                    will_resume = reason == INTERRUPTED_WILL_RESUME
+                    offer = None if will_resume else retry_action
                     # The requester stopped it and is watching: no notification; the status card becomes the result.
                     quiet = task.user_stopped and task.stopped_by == task.sender_id
-                    self._finish_quietly(progress, reason, "stopped", "" if quiet else notify, offer)
+                    command = "" if will_resume else local_command()
+                    self._finish_quietly(progress, reason, "stopped", "" if quiet else notify, offer, command)
                     return "stopped", str(exc) or "stopped"
                 LOGGER.warning("task %s failed: %s", incoming.message_id, exc, exc_info=True)
                 text = f"处理失败：{escape_markdown(str(exc))}" + hint
-                self._finish_quietly(progress, text, "failed", notify, retry_action)
+                self._finish_quietly(progress, text, "failed", notify, retry_action, local_command())
                 return "failed", str(exc)
             try:
-                progress.finish(result.text, outcome="done", summary=self._summary(result), mention=notify)
+                progress.finish(
+                    result.text,
+                    outcome="done",
+                    summary=self._summary(result),
+                    mention=notify,
+                    resume=local_command(),
+                )
             except Exception as exc:  # noqa: BLE001 - keep the answer recoverable and /retry possible
                 LOGGER.warning(
                     "answer for %s could not be delivered (%s); full text follows:\n%s",
@@ -271,14 +292,16 @@ class AgentRuns(BridgeCore):
 
     @staticmethod
     def _finish_quietly(
-        progress: ProgressReply, text: str, outcome: str, notify: str, retry_action: dict | None = None
+        progress: ProgressReply,
+        text: str,
+        outcome: str,
+        notify: str,
+        retry_action: dict | None = None,
+        resume: str = "",
     ) -> None:
         """Finish a failed/stopped run; a delivery error must not hide the original outcome."""
-        try:
-            if retry_action is not None:  # the notice becomes a card with 🔁 重试
-                progress.finish(text, outcome=outcome, mention=notify, retry_action=retry_action)
-            else:
-                progress.finish(text, outcome=outcome, mention=notify)
+        try:  # with retry_action the notice becomes a card with 🔁 重试
+            progress.finish(text, outcome=outcome, mention=notify, retry_action=retry_action, resume=resume)
         except Exception:  # noqa: BLE001
             LOGGER.warning("could not deliver the %s notice", outcome, exc_info=True)
 

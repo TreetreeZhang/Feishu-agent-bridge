@@ -705,6 +705,21 @@ class CardProgressReplyTests(unittest.TestCase):
         for card in (self.lark.card_updates[-1][1], self.lark.cards[-1][1]):  # live status, result
             self.assertNotRegex(card_text(card), r"(?i)<at id=all")
 
+    def test_answer_card_ends_with_the_resume_command(self):
+        progress = self.make()
+        progress.step("命令: make")
+        progress.finish("ok", mention=mention("ou_me"), resume="cd /repo && claude --resume abc")
+        elements = self.lark.cards[-1][1]["body"]["elements"]
+        self.assertEqual(elements[-1]["element_id"], "fb_resume")
+        self.assertIn("`cd /repo && claude --resume abc`", elements[-1]["content"])
+
+    def test_long_markdown_answer_ends_with_the_resume_command(self):
+        progress = self.make()
+        answer = "\n\n".join(f"paragraph {index} " + "word " * 200 for index in range(20))
+        progress.finish(answer, mention=mention("ou_me"), resume="cd /repo && claude --resume abc")
+        self.assertTrue(self.lark.replies[-1][1].endswith("\n\n本地继续：`cd /repo && claude --resume abc`"))
+        self.assertNotIn("本地继续", self.lark.replies[0][1])
+
     def test_quiet_stop_turns_the_status_card_into_the_result(self):
         retry = action_value("retry", "om_root")
         progress = self.make()

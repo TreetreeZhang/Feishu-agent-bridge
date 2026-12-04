@@ -689,7 +689,13 @@ class ProgressReply:
         )
 
     def _answer_card(
-        self, body: str, outcome: str, summary: str, mention_id: str, retry_action: dict[str, Any] | None
+        self,
+        body: str,
+        outcome: str,
+        summary: str,
+        mention_id: str,
+        retry_action: dict[str, Any] | None,
+        resume: str = "",
     ) -> dict[str, Any]:
         """The result card with the folded process, trimmed from the start to fit; caller holds the lock."""
         cards = _cards()
@@ -708,6 +714,7 @@ class ProgressReply:
                 process_title=title,
                 retry_value=retry_action,
                 empty=EMPTY_ANSWER if outcome == "done" else "",
+                resume=resume,
             )
             if not entries or len(cards.card_json(card).encode("utf-8")) <= self.CARD_MAX_BYTES:
                 return card
@@ -803,7 +810,9 @@ class ProgressReply:
         summary: str = "",
         mention: str = "",
         retry_action: dict[str, Any] | None = None,
+        resume: str = "",
     ) -> None:
+        """Deliver the result; `resume` is the terminal command that continues the session, shown below it."""
         if self.finished:
             return
         self.finished = True
@@ -811,12 +820,14 @@ class ProgressReply:
         self.worker.join()
         body = neutralize_mentions((text or "").strip())
         offer = retry_action if outcome in {"failed", "stopped"} else None
-        if self.card and self._finish_card(body, outcome, summary, mention, offer):
+        if self.card and self._finish_card(body, outcome, summary, mention, offer, resume):
             return
         self._collapse_status(outcome, summary)
         if offer is not None:
-            if self._send_result_card(body, outcome, mention, offer):
+            if self._send_result_card(body, outcome, mention, offer, resume):
                 return
+        if resume:
+            body = f"{close_open_fence(body or EMPTY_ANSWER)}\n\n本地继续：{code_span(resume)}"
         chunks = split_text(body, MAX_MESSAGE_CHARS - 200) or [EMPTY_ANSWER]
         if mention:
             chunks[0] = _with_mention(mention, chunks[0])
@@ -835,14 +846,20 @@ class ProgressReply:
             )
 
     def _finish_card(
-        self, body: str, outcome: str, summary: str, mention: str, retry_action: dict[str, Any] | None
+        self,
+        body: str,
+        outcome: str,
+        summary: str,
+        mention: str,
+        retry_action: dict[str, Any] | None,
+        resume: str = "",
     ) -> bool:
         """Card mode: leave one card with the result and its folded process; False to use Markdown instead."""
         if len(body) > MAX_MESSAGE_CHARS - 200:
             return False  # long answers stay splittable Markdown; the status card keeps the steps
         match = _MENTION_ID.search(mention or "")
         with self.lock:
-            card = self._answer_card(body, outcome, summary, match.group(1) if match else "", retry_action)
+            card = self._answer_card(body, outcome, summary, match.group(1) if match else "", retry_action, resume)
         if not mention and self.editable:
             # Nobody to notify (the requester pressed ⏹): the status card becomes the result in place.
             try:
@@ -891,14 +908,20 @@ class ProgressReply:
         except Exception as exc:
             LOGGER.warning("final status edit failed for %s: %s", self.source_id, exc)
 
-    def _send_result_card(self, text: str, outcome: str, mention: str, retry_action: dict[str, Any]) -> bool:
+    def _send_result_card(
+        self, text: str, outcome: str, mention: str, retry_action: dict[str, Any], resume: str = ""
+    ) -> bool:
         """Send a failed/stopped result as one card with a 重试 button; False when Markdown must be used."""
         reply_card = getattr(self.lark, "reply_card", None)
         if not callable(reply_card) or len(text) > MAX_MESSAGE_CHARS - 200:
             return False
         match = _MENTION_ID.search(mention or "")
         card = _cards().result_card(
-            outcome, text or EMPTY_ANSWER, mention_id=match.group(1) if match else "", retry_value=retry_action
+            outcome,
+            text or EMPTY_ANSWER,
+            mention_id=match.group(1) if match else "",
+            retry_value=retry_action,
+            resume=resume,
         )
         try:
             reply_card(self.source_id, card, f"final-{self.source_id}-0")

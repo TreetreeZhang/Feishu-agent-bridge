@@ -6,9 +6,11 @@ import unittest
 from feishu_bridge.cards import (
     ACTIONS_ELEMENT_ID,
     NOTE_ELEMENT_ID,
+    RESUME_ELEMENT_ID,
     CardAction,
     CardCallbacks,
     action_value,
+    answer_card,
     approval_card,
     approval_result_card,
     card_json,
@@ -254,6 +256,22 @@ class BuilderTests(unittest.TestCase):
         self.assertIsNone(without_buttons(""))
         self.assertIsNone(without_buttons('{"elements": []}'))  # Card 1.0 / not ours
         self.assertIsNone(without_buttons({"schema": "2.0", "body": {"elements": "x"}}))
+
+    def test_answer_card_shows_the_resume_command_above_the_buttons(self):
+        retry = action_value("retry", "om_root")
+        command = "cd /repo && claude --resume abc-123"
+        card = answer_card("failed", "boom", process="- `命令: make`", retry_value=retry, resume=command)
+        tags = [item.get("element_id") or item["tag"] for item in card["body"]["elements"]]
+        self.assertEqual(tags, ["markdown", "fb_process", RESUME_ELEMENT_ID, ACTIONS_ELEMENT_ID, NOTE_ELEMENT_ID])
+        line = card["body"]["elements"][2]
+        self.assertEqual(line["text_size"], "notation")
+        self.assertEqual(line["content"], f"<font color='grey'>本地继续：</font>`{command}`")
+        # A 重试 click drops the buttons but keeps the command.
+        clicked = without_buttons(card_json(card), "🔁 已重试")
+        self.assertIn(RESUME_ELEMENT_ID, [item.get("element_id") for item in clicked["body"]["elements"]])
+        self.assertNotIn(RESUME_ELEMENT_ID, [item.get("element_id") for item in walk(answer_card("done", "ok"))])
+        failed = result_card("failed", "boom", retry_value=retry, resume=command)
+        self.assertIn(RESUME_ELEMENT_ID, [item.get("element_id") for item in walk(failed)])
 
 
 if __name__ == "__main__":
