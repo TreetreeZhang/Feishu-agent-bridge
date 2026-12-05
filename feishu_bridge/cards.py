@@ -30,8 +30,13 @@ from feishu_bridge.lark import _FENCE_RE, _fence_states, _with_mention, code_spa
 CARD_EVENT_TYPE = "card.action.trigger"
 PAYLOAD_MARK = "fb"  # value key marking buttons of this bridge; its value is the payload version
 PAYLOAD_VERSION = 1
-ACTIONS = {"ok": "/ok", "no": "/no", "stop": "/stop", "retry": "/retry"}
+ACTIONS = {"ok": "/ok", "no": "/no", "stop": "/stop", "retry": "/retry", "menu": "/menu"}
 QUEUED_ACTIONS = frozenset({"retry"})  # runs an agent: same per-topic FIFO as messages
+# Buttons of the 🧰 常用功能 card (action "menu"): reference -> the text command they stand for.
+MENU_ITEMS = {"status": "/status", "stop": "/stop", "retry": "/retry", "projects": "/projects", "sessions": "/sessions"}
+MENU_USE = "use:"  # reference prefix of the 🔀 buttons: "use:<profile>" stands for `/use <profile>`
+MENU_QUEUED = frozenset({"retry", "use"})  # may run an agent: same per-topic FIFO as messages
+MENU_MAX_PROFILES = 6
 ACTIONS_ELEMENT_ID = "fb_actions"  # element_id of the button row, so an update can drop it
 NOTE_ELEMENT_ID = "fb_note"
 RESUME_ELEMENT_ID = "fb_resume"  # the 本地继续 line; kept when a click drops the buttons
@@ -43,8 +48,16 @@ _REF_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 # ---------------------------------------------------------------- payloads and parsing
 
 
+def menu_command(ref: str) -> str:
+    """The text command a 常用功能 button stands for, e.g. "/status" or "/use codex"; "" for an unknown one."""
+    if ref.startswith(MENU_USE):
+        profile = ref[len(MENU_USE) :]
+        return f"/use {profile}" if profile else ""
+    return MENU_ITEMS.get(ref, "")
+
+
 def action_value(name: str, root_id: str, ref: str = "") -> dict[str, Any]:
-    """Callback value of one of our buttons: action, topic root, optional reference (approval id, run id)."""
+    """Callback value of one of our buttons: action, topic root, optional reference (approval id, run id, menu item)."""
     if name not in ACTIONS:
         raise ValueError(f"unknown card action: {name}")
     value: dict[str, Any] = {PAYLOAD_MARK: PAYLOAD_VERSION, "a": name, "t": root_id}
@@ -57,10 +70,10 @@ def action_value(name: str, root_id: str, ref: str = "") -> dict[str, Any]:
 class CardAction:
     """A click on one of the bridge's buttons. `operator_id` is NOT authorized yet; check it like a sender."""
 
-    name: str  # "ok" | "no" | "stop" | "retry"
+    name: str  # "ok" | "no" | "stop" | "retry" | "menu"
     chat_id: str
     root_id: str  # topic root from the button value
-    ref: str  # approval request id / run reference; "" when absent
+    ref: str  # approval request id / run reference / menu item; "" when absent
     operator_id: str
     message_id: str  # the card that was clicked
     event_id: str
@@ -74,12 +87,14 @@ class CardAction:
 
     @property
     def queued(self) -> bool:
+        if self.name == "menu":
+            return self.ref.split(":", 1)[0] in MENU_QUEUED
         return self.name in QUEUED_ACTIONS
 
     @property
     def command(self) -> str:
-        """The equivalent text command, e.g. "/ok"."""
-        return ACTIONS[self.name]
+        """The equivalent text command, e.g. "/ok"; for a 常用功能 button the one it stands for."""
+        return menu_command(self.ref) if self.name == "menu" else ACTIONS[self.name]
 
 
 def _json_object(value: Any) -> dict[str, Any] | None:
@@ -131,6 +146,8 @@ def parse_card_action(event: dict[str, Any]) -> CardAction | None:
     if name not in ACTIONS or not isinstance(root_id, str) or not _ID_RE.match(root_id):
         return None
     if not isinstance(ref, str) or (ref and not _REF_RE.match(ref)):
+        return None
+    if name == "menu" and not menu_command(ref):
         return None
     chat_id = str(event.get("chat_id") or "")
     operator_id = str(event.get("operator_id") or "")
@@ -279,12 +296,16 @@ def button(label: str, value: dict[str, Any], kind: str = "default") -> dict[str
     }
 
 
-def button_row(*buttons: dict[str, Any]) -> dict[str, Any]:
-    """Buttons side by side; the row has a fixed element_id so a later update can remove it."""
+def button_row(*buttons: dict[str, Any], element_id: str = ACTIONS_ELEMENT_ID, flex_mode: str = "none") -> dict:
+    """Buttons side by side; the row has a fixed element_id so a later update can remove it.
+
+    Element ids must be unique within a card, so a card with several rows names each one; `flex_mode="flow"`
+    wraps buttons that do not fit (narrow phone screens).
+    """
     return {
         "tag": "column_set",
-        "element_id": ACTIONS_ELEMENT_ID,
-        "flex_mode": "none",
+        "element_id": element_id,
+        "flex_mode": flex_mode,
         "horizontal_spacing": "8px",
         "columns": [{"tag": "column", "width": "auto", "elements": [item]} for item in buttons],
     }
@@ -417,12 +438,14 @@ def result_card(
 PROCESS_ELEMENT_ID = "fb_process"
 
 
-def collapsible_panel(title: str, elements: list[dict[str, Any]], *, element_id: str = PROCESS_ELEMENT_ID) -> dict:
+def collapsible_panel(
+    title: str, elements: list[dict[str, Any]], *, element_id: str = PROCESS_ELEMENT_ID, expanded: bool = False
+) -> dict:
     """A folded section (Card 2.0 `collapsible_panel`); `title` is plain text, shown with a ▾ on the right."""
     return {
         "tag": "collapsible_panel",
         "element_id": element_id,
-        "expanded": False,
+        "expanded": expanded,
         "header": {
             "title": {"tag": "plain_text", "content": " ".join(title.split())},
             "vertical_align": "center",
@@ -497,3 +520,46 @@ def without_buttons(card_content: Any, note: str = "") -> dict | None:
         kept.append(_note(note))
     config = value.get("config") if isinstance(value.get("config"), dict) else {}
     return {**value, "config": {**config, "update_multi": True}, "body": {**value["body"], "elements": kept}}
+
+
+MENU_TITLE = "🧰 常用功能"
+
+
+def menu_card(root_id: str, profiles: list[str], commands: str, *, expanded: bool = False) -> dict:
+    """🧰 常用功能: buttons for the topic's common commands, with the full command list in a folded section.
+
+    Every button stands for a text command (menu_command) and is handled like it, with the same checks, in the
+    topic `root_id`. `profiles` get a 🔀 button each when there is more than one; names that cannot ride in a
+    button value are left out. `commands` is bridge Markdown (post flavour); `expanded` unfolds it (/help).
+    """
+
+    def item(label: str, ref: str, kind: str = "default") -> dict[str, Any]:
+        return button(label, action_value("menu", root_id, ref), kind)
+
+    elements = [
+        button_row(
+            item("📊 状态", "status", "primary"),
+            item("⏹ 停止", "stop", "danger"),
+            item("🔁 重试", "retry"),
+            element_id="fb_menu_topic",
+            flex_mode="flow",
+        )
+    ]
+    usable = [name for name in profiles if _REF_RE.match(MENU_USE + name)][:MENU_MAX_PROFILES]
+    if len(usable) > 1:
+        elements.append(_markdown("<font color='grey'>切换 agent（主人）</font>", size="notation"))
+        switch = [item(f"🔀 {name}", MENU_USE + name) for name in usable]
+        elements.append(button_row(*switch, element_id="fb_menu_use", flex_mode="flow"))
+    elements.append(_markdown("<font color='grey'>本机（主人）</font>", size="notation"))
+    elements.append(
+        button_row(
+            item("📁 已接入项目", "projects"),
+            item("💻 本地会话", "sessions"),
+            element_id="fb_menu_local",
+            flex_mode="flow",
+        )
+    )
+    help_body = [_markdown(card_markdown(commands))]
+    elements.append(collapsible_panel("全部命令", help_body, element_id="fb_menu_help", expanded=expanded))
+    elements.append(_note("按钮作用于本话题，结果回复在下面；也可以 @我 输入命令"))
+    return card(MENU_TITLE, "indigo", elements, summary=MENU_TITLE)

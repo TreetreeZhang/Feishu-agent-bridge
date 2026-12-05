@@ -1,6 +1,6 @@
 """Fast-path commands, answered on the control executor outside the topic queue and lock.
 
-/help /status /stop /ok /no for everyone; /new /projects /sessions /follow for owners.
+/help /menu /status /stop /ok /no for everyone; /new /projects /sessions /follow for owners.
 """
 
 from __future__ import annotations
@@ -12,8 +12,9 @@ from pathlib import Path
 from typing import Any
 
 from feishu_bridge.bridge.core import BridgeCore, Incoming
+from feishu_bridge.cards import menu_card
 from feishu_bridge.config import FolderBinding
-from feishu_bridge.lark import code_span, escape_markdown, format_duration
+from feishu_bridge.lark import code_span, escape_markdown, format_duration, reply_card_or_text
 from feishu_bridge.setup import display_path
 from feishu_bridge.store import Session
 from feishu_bridge.sync import (
@@ -27,6 +28,7 @@ from feishu_bridge.sync import (
 LOGGER = logging.getLogger(__name__)
 
 HELP_COMMANDS = {"/help"}
+MENU_COMMANDS = {"/menu", "/菜单"}
 STATUS_COMMANDS = {"/status"}
 STOP_COMMANDS = {"/stop"}
 APPROVE_COMMANDS = {"/ok", "/approve", "/允许"}
@@ -38,6 +40,7 @@ FOLLOW_COMMANDS = {"/follow"}
 # Handled immediately on the control executor, never behind the topic queue or lock.
 CONTROL_COMMANDS = (
     HELP_COMMANDS
+    | MENU_COMMANDS
     | STATUS_COMMANDS
     | STOP_COMMANDS
     | APPROVE_COMMANDS
@@ -61,6 +64,7 @@ HELP_TEXT = "\n\n".join(
         "**命令**（先 @我）",
         "\n".join(
             [
+                "- `/menu` 常用功能按钮（只 @我 也可以）",
                 "- `/status` 话题状态和运行进度",
                 "- `/stop` 中止运行中的任务",
                 "- `/ok`、`/no [原因]` 批准或拒绝 agent 的操作请求",
@@ -106,16 +110,18 @@ class ControlCommands(BridgeCore):
             text = self._control(incoming, *command)
             if text:
                 self._reply(incoming.message_id, text)
-            else:  # answered elsewhere (e.g. on the status card): acknowledge the command itself
+            elif text == "":  # answered elsewhere (e.g. on the status card): acknowledge the command itself
                 self._add_reaction(incoming.message_id, "OK")
         except Exception as exc:  # noqa: BLE001 - report every failure to the topic
             self._report_failure(incoming, exc)
             return
         self.store.finish_message(incoming.message_id, "completed")
 
-    def _control(self, incoming: Incoming, name: str, argument: str) -> str:
-        if name in HELP_COMMANDS:
-            return HELP_TEXT
+    def _control(self, incoming: Incoming, name: str, argument: str) -> str | None:
+        """The reply text; "" when the command shows elsewhere (gets an OK reaction), None when already answered."""
+        if name in HELP_COMMANDS | MENU_COMMANDS:
+            # A bare @ (no text) is /help too; it and /menu fold the command list under the buttons.
+            return self._menu(incoming, expanded=name in HELP_COMMANDS and bool(incoming.text))
         if name in STATUS_COMMANDS:
             return self.status_text(incoming)
         if name in STOP_COMMANDS:
@@ -129,6 +135,16 @@ class ControlCommands(BridgeCore):
         if name in FOLLOW_COMMANDS:
             return self._follow(incoming, argument)
         return self._decide(incoming, name in APPROVE_COMMANDS, argument)
+
+    def _menu(self, incoming: Incoming, *, expanded: bool) -> str | None:
+        """The 🧰 常用功能 card while button clicks reach the bridge, else the command list as text."""
+        if not self._buttons_on():
+            return HELP_TEXT
+        profiles = [profile.name for profile in self.all_profiles()]
+        card = menu_card(incoming.root_id, profiles, HELP_TEXT, expanded=expanded)
+        message_id = incoming.message_id
+        reply_card_or_text(self.lark, message_id, card, HELP_TEXT, f"command-{message_id}-0")
+        return None
 
     def status_text(self, incoming: Incoming) -> str:
         session = self.store.get_session(incoming.key)

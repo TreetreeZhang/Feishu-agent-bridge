@@ -1,10 +1,12 @@
 """Interactive cards: payloads, the card.action.trigger parser, card Markdown and the card builders."""
 
 import json
+import re
 import unittest
 
 from feishu_bridge.cards import (
     ACTIONS_ELEMENT_ID,
+    MENU_MAX_PROFILES,
     NOTE_ELEMENT_ID,
     RESUME_ELEMENT_ID,
     CardAction,
@@ -18,6 +20,8 @@ from feishu_bridge.cards import (
     card_mention,
     card_person,
     escape_card_text,
+    menu_card,
+    menu_command,
     parse_card_action,
     result_card,
     status_card,
@@ -84,6 +88,22 @@ class PayloadTests(unittest.TestCase):
         self.assertTrue(retry.queued)
         self.assertEqual((retry.ref, retry.command), ("", "/retry"))
 
+    def test_menu_clicks_stand_for_their_commands(self):
+        status = parse_card_action(click(action_value("menu", "om_root", "status")))
+        self.assertEqual((status.name, status.ref, status.command, status.queued), ("menu", "status", "/status", False))
+        for ref, command in (("stop", "/stop"), ("projects", "/projects"), ("sessions", "/sessions")):
+            action = parse_card_action(click(action_value("menu", "om_root", ref)))
+            self.assertEqual((action.command, action.queued), (command, False))
+        # 重试 and 🔀 may run an agent, so they wait in the topic's queue like messages.
+        retry = parse_card_action(click(action_value("menu", "om_root", "retry")))
+        self.assertEqual((retry.command, retry.queued), ("/retry", True))
+        use = parse_card_action(click(action_value("menu", "om_root", "use:cursor-fast")))
+        self.assertEqual((use.command, use.queued), ("/use cursor-fast", True))
+        for ref in ("", "use:", "help", "ok", "new", "follow"):
+            with self.subTest(ref=ref):
+                self.assertEqual(menu_command(ref), "")
+                self.assertIsNone(parse_card_action(click({"fb": 1, "a": "menu", "t": "om_root", "r": ref})))
+
     def test_value_may_arrive_as_object(self):
         action = parse_card_action(click({"fb": 1, "a": "no", "t": "om_root"}))
         self.assertEqual(action.name, "no")
@@ -144,6 +164,44 @@ class PayloadTests(unittest.TestCase):
         state.mark_unavailable("callback not subscribed")
         self.assertFalse(state.available)
         self.assertEqual(state.detail, "callback not subscribed")
+
+
+class MenuCardTests(unittest.TestCase):
+    COMMANDS = "**命令**（先 @我）\n\n- `/status` 话题状态\n- `/use <profile>` 切换 agent"
+
+    @staticmethod
+    def panel(card):
+        return next(item for item in walk(card) if item.get("tag") == "collapsible_panel")
+
+    def test_buttons_stand_for_commands_of_the_topic(self):
+        card = menu_card("om_root", ["claude", "codex", "a b", "名字"], self.COMMANDS)
+        self.assertEqual(card["header"]["title"]["content"], "🧰 常用功能")
+        values = [item["behaviors"][0]["value"] for item in buttons(card)]
+        refs = [value["r"] for value in values]
+        # Profile names that cannot ride in a button value get no 🔀 button.
+        self.assertEqual(refs, ["status", "stop", "retry", "use:claude", "use:codex", "projects", "sessions"])
+        self.assertEqual(values, [action_value("menu", "om_root", ref) for ref in refs])
+        self.assertEqual(
+            [menu_command(ref) for ref in refs],
+            ["/status", "/stop", "/retry", "/use claude", "/use codex", "/projects", "/sessions"],
+        )
+        # Feishu rejects a card whose element ids repeat or break the format.
+        ids = [item["element_id"] for item in walk(card) if "element_id" in item]
+        self.assertEqual(len(ids), len(set(ids)))
+        for element_id in ids:
+            self.assertRegex(element_id, re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,19}$"))
+        self.assertIn("/use <profile>", markdown(card))  # the full command list, folded
+        self.assertFalse(self.panel(card)["expanded"])
+        self.assertTrue(self.panel(menu_card("om_root", ["codex"], self.COMMANDS, expanded=True))["expanded"])
+        self.assertLess(len(card_json(card).encode()), 30_000)
+
+    def test_switch_row_needs_two_profiles_and_is_capped(self):
+        single = menu_card("om_root", ["codex"], self.COMMANDS)
+        self.assertFalse([item for item in buttons(single) if item["behaviors"][0]["value"]["r"].startswith("use:")])
+        self.assertNotIn("切换 agent（主人）", markdown(single))
+        many = menu_card("om_root", [f"p{index}" for index in range(10)], self.COMMANDS)
+        switches = [item for item in buttons(many) if item["behaviors"][0]["value"]["r"].startswith("use:")]
+        self.assertEqual(len(switches), MENU_MAX_PROFILES)
 
 
 class CardMarkdownTests(unittest.TestCase):

@@ -1,4 +1,4 @@
-"""Card buttons wired into the bridge (允许/拒绝, ⏹, 🔁 重试) and messages without @ in active topics."""
+"""Card buttons wired into the bridge (允许/拒绝, ⏹, 🔁 重试, 🧰 常用功能) and messages without @ in active topics."""
 
 import json
 import tempfile
@@ -9,6 +9,7 @@ from pathlib import Path
 try:
     from test_bridge import (
         BASE_EVENT,
+        NAMED_MENTIONS,
         FakeBroker,
         FakeLark,
         FakeRunner,
@@ -21,6 +22,7 @@ try:
 except ModuleNotFoundError:  # run as tests.test_cards_bridge from the repository root
     from tests.test_bridge import (
         BASE_EVENT,
+        NAMED_MENTIONS,
         FakeBroker,
         FakeLark,
         FakeRunner,
@@ -423,3 +425,168 @@ class NoMentionTests(CardBridgeTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MenuTests(CardBridgeTestCase):
+    """🧰 常用功能: /menu, /help and a bare @ send it; its buttons answer like the text commands, again and again."""
+
+    @staticmethod
+    def help_panel(card):
+        return next(item for item in card["body"]["elements"] if item.get("element_id") == "fb_menu_help")
+
+    def open_menu(self, lark, bridge, message_id="om_menu", **extra):
+        bridge.handle_event(message(message_id, "/menu", **extra))
+        return lark.find_cards("🧰 常用功能")[-1]
+
+    @staticmethod
+    def anchor(lark, key):
+        """The reply sent with idempotency key `key`, with the message id FakeLark gave it."""
+        index = next(i for i, (_, _, item) in enumerate(lark.replies) if item == key)
+        reply_to, text, _ = lark.replies[index]
+        return reply_to, text, f"reply-{index + 1}"
+
+    def test_menu_help_and_bare_mention_send_the_card(self) -> None:
+        bridge, runners, lark = self.make()
+        reply_to, menu, key, _ = self.open_menu(lark, bridge)
+        self.assertEqual((reply_to, key), ("om_menu", "command-om_menu-0"))
+        self.assertEqual(buttons(menu)[0], action_value("menu", "om_menu", "status"))
+        self.assertIn(action_value("menu", "om_menu", "use:claude"), buttons(menu))
+        self.assertFalse(self.help_panel(menu)["expanded"])
+        self.assertEqual((lark.replies, lark.reactions), ([], []))
+        self.assertEqual(bridge.store.message_status("om_menu"), "completed")
+        # /help unfolds the command list; a bare @ and /菜单 show it folded. Each card acts on its own topic.
+        bridge.handle_event(message("om_help", "/help", root_id="om_topic"))
+        self.assertTrue(self.help_panel(lark.cards[-1][1])["expanded"])
+        self.assertEqual(buttons(lark.cards[-1][1])[0], action_value("menu", "om_topic", "status"))
+        bridge.handle_event(message("om_bare", "@Feishu CLI", mentions=NAMED_MENTIONS))
+        self.assertFalse(self.help_panel(lark.cards[-1][1])["expanded"])
+        bridge.handle_event(message("om_zh", "/菜单"))
+        self.assertEqual(len(lark.find_cards("🧰 常用功能")), 4)
+        self.assertEqual(lark.replies, [])
+        self.assertFalse(runners["codex"].requests)
+
+    def test_without_buttons_menu_is_the_command_list(self) -> None:
+        bridge, _, lark = self.make(buttons_on=False)
+        bridge.handle_event(message("om_menu", "/menu"))
+        self.assertEqual(lark.cards, [])
+        self.assertIn("`/status`", lark.replies[-1][1])
+        self.assertIn("`/menu`", lark.replies[-1][1])
+
+    def test_status_and_stop_answer_under_the_menu_every_time(self) -> None:
+        bridge, runners, lark = self.make()
+        _, _, _, menu_id = self.open_menu(lark, bridge, "om_root")
+        status = action_value("menu", "om_root", "status")
+        bridge.handle_card_action(click(status, menu_id, event_id="ev_1"))
+        bridge.handle_card_action(click(status, menu_id, event_id="ev_2"))
+        bridge.handle_card_action(click(status, menu_id, event_id="ev_2"))  # redelivered
+        answers = [(reply_to, key) for reply_to, text, key in lark.replies if "任务：空闲" in text]
+        self.assertEqual(answers, [(menu_id, "menu-ev_1-0"), (menu_id, "menu-ev_2-0")])
+        bridge.handle_card_action(click(action_value("menu", "om_root", "stop"), menu_id, event_id="ev_3"))
+        self.assertEqual(lark.replies[-1], (menu_id, "当前没有运行中的任务。", "menu-ev_3-0"))
+        self.assertEqual(lark.updates, [])  # the menu card itself stays as it is
+        self.assertFalse(runners["codex"].requests)
+
+    def test_stop_button_stops_the_topic_run(self) -> None:
+        started = threading.Event()
+
+        def block(request, hooks):
+            started.set()
+            if request.cancel.wait(3):
+                raise AgentCancelled("cancelled")
+
+        runner = FakeRunner("codex", [block])
+        config = make_config(self.folder, write_senders=frozenset({"ou_owner"}))
+        bridge, _, lark = self.make(config, make_runners(codex=runner))
+        worker = run_in_thread(bridge.handle_event, message("om_root", "长任务"))
+        self.assertTrue(started.wait(3))
+        _, _, _, status_id = lark.wait_for_card("⏳ 运行中")
+        _, _, _, menu_id = self.open_menu(lark, bridge, root_id="om_root")
+        stop = action_value("menu", "om_root", "stop")
+        bridge.handle_card_action(click(stop, menu_id, operator="ou_other", event_id="ev_other"))
+        self.assertEqual(lark.replies[-1][1:], ("只有 owner 或任务发起人可以 `/stop`", "menu-error-ev_other"))
+        self.assertFalse(runner.requests[0].cancel.is_set())
+        bridge.handle_card_action(click(stop, menu_id, event_id="ev_stop"))  # the run's sender
+        worker.join(3)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(runner.requests[0].cancel.is_set())
+        self.assertEqual(lark.updated(status_id)[-1]["header"]["title"]["content"], "⏹ 已停止")
+        self.assertFalse([key for _, _, key in lark.replies if key.startswith("menu-ev_stop")])  # the card says it
+
+    def test_owner_buttons_check_the_clicker(self) -> None:
+        config = make_config(self.folder, write_senders=frozenset({"ou_owner"}))
+        bridge, _, lark = self.make(config)
+        _, _, _, menu_id = self.open_menu(lark, bridge, "om_root", sender_id="ou_owner")
+        bridge.handle_card_action(click(action_value("menu", "om_root", "projects"), menu_id, "ou_other", "ev_1"))
+        bridge.handle_card_action(click(action_value("menu", "om_root", "sessions"), menu_id, "ou_other", "ev_2"))
+        # Each refusal has a key of its own, so the second one is not swallowed as a repeat of the first.
+        self.assertEqual(
+            [(reply_to, key) for reply_to, _, key in lark.replies],
+            [(menu_id, "menu-error-ev_1"), (menu_id, "menu-error-ev_2")],
+        )
+        self.assertIn("只有主人", lark.replies[0][1])
+        self.assertEqual(bridge.store.message_status("card:ev_1"), "failed")
+        bridge.handle_card_action(click(action_value("menu", "om_root", "projects"), menu_id, "ou_owner", "ev_3"))
+        self.assertIn("已接入 1 个项目", lark.replies[-1][1])
+
+    def test_retry_runs_from_a_reply_of_its_own_each_time(self) -> None:
+        runner = FakeRunner("codex", [RuntimeError("boom"), RuntimeError("boom again")])
+        bridge, _, lark = self.make(runners=make_runners(codex=runner))
+        bridge.handle_event(message("om_root", "构建项目"))
+        lark.wait_for_card("❌ 处理失败")
+        _, _, _, menu_id = self.open_menu(lark, bridge, root_id="om_root")
+        retry = action_value("menu", "om_root", "retry")
+
+        bridge.handle_card_action(click(retry, menu_id, operator="ou_other", event_id="ev_x"))
+        self.assertEqual(lark.replies[-1][1:], ("只有原请求发送者可以重试；其他用户请重新发送请求", "menu-error-ev_x"))
+        self.assertEqual(len(runner.requests), 1)
+
+        bridge.handle_card_action(click(retry, menu_id, event_id="ev_1"))
+        reply_to, text, first = self.anchor(lark, "menu-ev_1")
+        self.assertEqual((reply_to, text), (menu_id, "🔁 重试上一条请求"))
+        self.assertIn("构建项目", runner.requests[1].prompt)
+        # The run's status card and result hang off that reply, so the next click gets fresh messages.
+        self.assertIn((first, f"progress-{first}"), [(item[0], item[2]) for item in lark.cards])
+        bridge.handle_card_action(click(retry, menu_id, event_id="ev_1"))  # redelivered
+        self.assertEqual(len(runner.requests), 2)
+
+        bridge.handle_card_action(click(retry, menu_id, event_id="ev_2"))
+        _, _, second = self.anchor(lark, "menu-ev_2")
+        self.assertNotEqual(first, second)
+        self.assertEqual(len(runner.requests), 3)
+        self.assertEqual(lark.cards[-1][0], second)
+        self.assertEqual(card_title(lark.cards[-1][1]), "✅ 完成")
+        self.assertIsNone(bridge.store.get_pending_request("oc_chat:om_root"))
+        self.assertEqual(lark.updated(menu_id), [])
+
+        bridge.handle_card_action(click(retry, menu_id, event_id="ev_3"))  # nothing left to retry
+        self.assertEqual(lark.replies[-1][1:], ("当前话题没有可重试的请求", "menu-error-ev_3"))
+        self.assertEqual(len(runner.requests), 3)
+
+    def test_switch_buttons(self) -> None:
+        config = make_config(self.folder, write_senders=frozenset({"ou_owner"}))
+        bridge, runners, lark = self.make(config)
+        _, _, _, menu_id = self.open_menu(lark, bridge, "om_root", sender_id="ou_owner")
+        use_claude = action_value("menu", "om_root", "use:claude")
+        bridge.handle_card_action(click(use_claude, menu_id, operator="ou_other", event_id="ev_x"))
+        self.assertEqual(lark.replies[-1][1:], ("只有 owner 可以切换 profile", "menu-error-ev_x"))
+
+        # Before the session starts a switch is just saved: one reply, no run.
+        bridge.handle_card_action(click(use_claude, menu_id, operator="ou_owner", event_id="ev_1"))
+        self.assertEqual(lark.replies[-1][0::2], (menu_id, "menu-ev_1-0"))
+        self.assertIn("已切换到 claude", lark.replies[-1][1])
+        self.assertEqual(bridge.store.get_session("oc_chat:om_root").profile, "claude")
+        bridge.handle_event(message("om_go", "开始", root_id="om_root", sender_id="ou_owner"))
+        self.assertEqual(len(runners["claude"].requests), 1)
+
+        # Once it has started, the current profile is refused up front; another one is a handover run.
+        bridge.handle_card_action(click(use_claude, menu_id, operator="ou_owner", event_id="ev_2"))
+        self.assertEqual(lark.replies[-1][1:], ("当前话题已经使用 profile：claude", "menu-error-ev_2"))
+        use_codex = action_value("menu", "om_root", "use:codex")
+        bridge.handle_card_action(click(use_codex, menu_id, operator="ou_owner", event_id="ev_3"))
+        reply_to, text, anchor = self.anchor(lark, "menu-ev_3")
+        self.assertEqual((reply_to, text), (menu_id, "🔀 切换到 codex"))
+        self.assertEqual(len(runners["claude"].requests), 2)  # the handover summary
+        self.assertEqual(len(runners["codex"].requests), 1)
+        self.assertIn((anchor, f"progress-{anchor}"), [(item[0], item[2]) for item in lark.cards])
+        session = bridge.store.get_session("oc_chat:om_root")
+        self.assertEqual((session.profile, session.agent), ("codex", "codex"))

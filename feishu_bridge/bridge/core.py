@@ -197,18 +197,24 @@ class BridgeCore:
             model_override=model_override,
         )
 
-    def _reply(self, message_id: str, text: str) -> None:
+    def _reply(self, message_id: str, text: str, key: str = "") -> None:
+        """Reply in parts; `key` (default: one per message) makes the idempotency keys, so a resend is no repeat."""
+        key = key or f"command-{message_id}"
         for index, chunk in enumerate(split_text(text, MAX_MESSAGE_CHARS - 100) or ["（空）"]):
-            self.lark.reply(message_id, chunk, f"command-{message_id}-{index}")
+            self.lark.reply(message_id, chunk, f"{key}-{index}")
+
+    @staticmethod
+    def _failure_text(exc: Exception, what: str) -> str:
+        """The topic's wording for a failure: refusals as they are, anything else as 处理失败 (logged with trace)."""
+        if isinstance(exc, (PermissionError, ValueError)):
+            LOGGER.info("rejected %s: %s", what, exc)
+            return str(exc)
+        LOGGER.exception("failed to handle %s", what)
+        return f"处理失败：{escape_markdown(str(exc))}"
 
     def _report_failure(self, incoming: Incoming, exc: Exception, working_reaction: str | None = None) -> None:
         """Direct reply for failures before any status message exists (commands, refused requests)."""
-        if isinstance(exc, (PermissionError, ValueError)):
-            LOGGER.info("rejected message %s: %s", incoming.message_id, exc)
-            text = str(exc)
-        else:
-            LOGGER.exception("failed to handle message %s", incoming.message_id)
-            text = f"处理失败：{escape_markdown(str(exc))}"
+        text = self._failure_text(exc, f"message {incoming.message_id}")
         self.store.finish_message(incoming.message_id, "failed", str(exc))
         try:
             self.lark.reply(incoming.message_id, text, f"bridge-error-{incoming.message_id}")

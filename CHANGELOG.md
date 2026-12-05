@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- 🧰 常用功能 card: a bare @bot, `/menu` (`/菜单`) or `/help` replies with buttons for the topic's common commands
+  (📊 状态, ⏹ 停止, 🔁 重试, a 🔀 button per profile, and 📁 已接入项目 / 💻 本地会话 for owners), with the full command
+  list folded below (unfolded for `/help`). A click is handled like the text command it stands for, with the same
+  checks, and answered under the card, which stays and can be clicked again. 重试, and a switch that hands a started
+  session over, first post a short "🔁 重试上一条请求" / "🔀 切换到 …" reply that the run's status card follows. Without
+  the `card.action.trigger` callback these commands send the text command list, as `/help` did before.
+
 ## 0.5.0
 
 ### Added

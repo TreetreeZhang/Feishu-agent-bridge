@@ -1,4 +1,5 @@
-"""Card buttons: 允许/拒绝 on approval requests, ⏹ on the status card, 🔁 重试 on failed or stopped results.
+"""Card buttons: 允许/拒绝 on approval requests, ⏹ on the status card, 🔁 重试 on failed or stopped results,
+and the 🧰 常用功能 card (/menu, /help, a bare @).
 
 A click (feishu_bridge.cards.CardAction, from the card.action.trigger consumer) is handled like the text
 command it stands for, with the same owner/sender checks; the text commands keep working. Buttons are only
@@ -9,6 +10,7 @@ the `@我 /ok` style hints.
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from feishu_bridge.bridge.core import BridgeCore, Incoming, RunningTask
@@ -21,7 +23,8 @@ from feishu_bridge.cards import (
     notice_card,
     without_buttons,
 )
-from feishu_bridge.lark import reply_card_or_text
+from feishu_bridge.commands import parse_command
+from feishu_bridge.lark import escape_markdown, reply_card_or_text
 
 if TYPE_CHECKING:
     from feishu_bridge.approval import ApprovalRequest
@@ -30,6 +33,8 @@ LOGGER = logging.getLogger(__name__)
 
 APPROVERS_ONLY = "只有 owner 可以批准或拒绝 agent 的操作"
 RETRY_SENDER_ONLY = "只有原请求发送者可以重试；其他用户请重新发送请求"
+NOTHING_TO_RETRY = "当前话题没有可重试的请求"
+SWITCH_OWNERS_ONLY = "只有 owner 可以切换 profile"
 
 
 class CardButtons(BridgeCore):
@@ -63,6 +68,9 @@ class CardButtons(BridgeCore):
             owner=action.operator_id in self.config.write_senders,
         )
         claim = f"card:{action.event_id}"
+        if action.name == "menu":
+            self._menu_click(incoming, action, claim)
+            return
         if action.name == "retry":
             self._retry_click(incoming, action, claim)
             return
@@ -109,6 +117,86 @@ class CardButtons(BridgeCore):
         note = f"🔁 {card_person(incoming.sender_id)} 已重试"
         self._retire_card(action, note, notice_card("🔁 已重试", "grey", note))
         self._handle_incoming(incoming, claim_id=claim, react=False)  # /retry: same checks and run as the text
+
+    # ------------------------------------------------------------- 🧰 常用功能
+
+    def _menu_click(self, incoming: Incoming, action: CardAction, claim: str) -> None:
+        """A 常用功能 button: answered like its text command, under the menu card, which stays as it is.
+
+        Replies are keyed by the click, so a button works again and again. 重试 and 🔀 arrive in the topic's queue.
+        """
+        name, argument = parse_command(action.command) or ("", "")
+        incoming = replace(incoming, text=action.command)
+        if action.queued:
+            self._menu_queued(incoming, action, claim, name, argument)
+            return
+        if not self.store.claim_message(claim):
+            LOGGER.info("ignoring duplicate card click %s", action.event_id)
+            return
+        try:
+            text = self._control(incoming, name, argument)  # /status /stop /projects /sessions
+            if text:  # "" for ⏹ while the status card already says 正在停止
+                self._reply(action.message_id, text, f"menu-{action.event_id}")
+        except Exception as exc:  # noqa: BLE001 - answered in the topic like a command
+            self._click_failure(action, claim, exc)
+            return
+        self.store.finish_message(claim, "completed")
+
+    def _menu_queued(self, incoming: Incoming, action: CardAction, claim: str, name: str, argument: str) -> None:
+        """重试 or 🔀, on the topic's worker. A run is anchored on a short reply of its own: its status card,
+        journal and answer key off that message, which the menu card (clicked again and again) cannot be."""
+        if self.store.message_status(claim) is not None:
+            LOGGER.info("ignoring duplicate card click %s", action.event_id)
+            return
+        try:
+            if name == "/retry":
+                pending = self.store.get_pending_request(incoming.key)
+                if pending is None:
+                    raise ValueError(NOTHING_TO_RETRY)
+                if pending.sender_id != incoming.sender_id:
+                    raise PermissionError(RETRY_SENDER_ONLY)
+                note = "🔁 重试上一条请求"
+            else:
+                if not incoming.owner:
+                    raise PermissionError(SWITCH_OWNERS_ONLY)
+                if self._switch_before_session(incoming, action, claim, argument):
+                    return
+                note = f"🔀 切换到 {escape_markdown(argument)}"  # a handover run follows (see _migrate)
+            anchor = self.lark.reply(action.message_id, note, f"menu-{action.event_id}")
+        except Exception as exc:  # noqa: BLE001 - answered in the topic like a command
+            self._click_failure(action, claim, exc)
+            return
+        self._handle_incoming(replace(incoming, message_id=anchor), claim_id=claim, react=False)
+
+    def _switch_before_session(self, incoming: Incoming, action: CardAction, claim: str, profile: str) -> bool:
+        """🔀 in a topic whose agent session has not started: switch like `/use` (no run, so no anchor).
+
+        False when the session has started: switching then hands it over through a run (checked here first for an
+        unknown or the current profile, so those are refused without an anchor).
+        """
+        with self._session_lock(incoming.key):
+            session = self.store.get_session(incoming.key)
+            if session is not None and session.thread_id:
+                if self.find_profile(profile).name == self.profile_for(session).name:
+                    raise ValueError(f"当前话题已经使用 profile：{escape_markdown(profile)}")
+                return False
+            if not self.store.claim_message(claim):
+                return True
+            text = self._use(incoming, session, profile)
+        self._reply(action.message_id, text, f"menu-{action.event_id}")
+        self.store.finish_message(claim, "completed")
+        return True
+
+    def _click_failure(self, action: CardAction, claim: str, exc: Exception) -> None:
+        """A refused or failed click, answered under its card with a key of its own (the card gets many clicks)."""
+        text = self._failure_text(exc, f"card click {action.event_id}")
+        self.store.finish_message(claim, "failed", str(exc))
+        try:
+            self.lark.reply(action.message_id, text, f"menu-error-{action.event_id}")
+        except Exception:  # noqa: BLE001 - preserve the original failure
+            LOGGER.exception("failed to report a card click failure to Feishu")
+
+    # ------------------------------------------------------------- helpers
 
     def _retire_card(self, action: CardAction, note: str, fallback: dict) -> None:
         """Drop the clicked card's buttons (keeping its content when lark-cli fetched it) and add a note."""
