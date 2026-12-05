@@ -136,6 +136,11 @@ class Store:
                     updated_at REAL NOT NULL,
                     resumes INTEGER NOT NULL DEFAULT 0
                 );
+                CREATE TABLE IF NOT EXISTS direct_chats (
+                    chat_id TEXT PRIMARY KEY,
+                    sender_id TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                );
                 """
             )
             self._add_missing_columns("sessions", ("profile", "agent", "model_override"))
@@ -190,6 +195,22 @@ class Store:
                 "UPDATE messages SET status = ?, updated_at = ?, error = ? WHERE message_id = ?",
                 (status, time.time(), error[:2000], message_id),
             )
+
+    def remember_direct_chat(self, chat_id: str, sender_id: str) -> None:
+        """An owner's private chat with the bot, so clicks, resumes and syncs there (no chat type) find it."""
+        with self.lock, self.db:
+            self.db.execute(
+                """
+                INSERT INTO direct_chats(chat_id, sender_id, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(chat_id) DO UPDATE SET sender_id=excluded.sender_id, updated_at=excluded.updated_at
+                """,
+                (chat_id, sender_id, time.time()),
+            )
+
+    def is_direct_chat(self, chat_id: str) -> bool:
+        with self.lock:
+            row = self.db.execute("SELECT 1 FROM direct_chats WHERE chat_id = ?", (chat_id,)).fetchone()
+        return row is not None
 
     def message_status(self, message_id: str) -> str | None:
         with self.lock:

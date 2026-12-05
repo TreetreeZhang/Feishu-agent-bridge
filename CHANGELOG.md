@@ -4,6 +4,11 @@
 
 ### Added
 
+- Private chats: with `"direct_messages": {"path": "<folder>"}`, owners can message the bot directly, without an @.
+  Each new message starts a session in that folder, answered in the message's thread; replies in the thread continue
+  it. Other people's private messages are ignored. Commands, card buttons, attachments and auto-resume work there as
+  in topics (private chats the bridge has answered are remembered so their clicks and resumes find the folder).
+  `feishu-bridge check` and the startup log show whether it is on. Needs `im:message.p2p_msg:readonly`.
 - 🧰 常用功能 card: a bare @bot, `/menu` (`/菜单`) or `/help` replies with buttons for the topic's common commands
   (📊 状态, ⏹ 停止, 🔁 重试, a 🔀 button per profile, and 📁 已接入项目 / 💻 本地会话 for owners), with the full command
   list folded below (unfolded for `/help`). A click is handled like the text command it stands for, with the same

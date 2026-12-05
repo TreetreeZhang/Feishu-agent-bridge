@@ -53,9 +53,11 @@ KNOWN_KEYS = frozenset(
         "codex_sessions_dir",
         "claude_projects_dir",
         "sync_poll_seconds",
+        "direct_messages",
     }
 )
 FOLDER_KEYS = frozenset({"path", "chat_id", "allowed_senders", "approvals"})
+DIRECT_KEYS = frozenset({"path"})
 
 
 @dataclass(frozen=True)
@@ -64,6 +66,7 @@ class FolderBinding:
     chat_id: str
     allowed_senders: frozenset[str]
     approvals: bool | None = None  # None: use BridgeConfig.approvals
+    direct: bool = False  # an owner's private chat with the bot, in the direct_messages folder (not in folders[])
 
 
 @dataclass(frozen=True)
@@ -106,6 +109,8 @@ class BridgeConfig:
     idle_timeout_seconds: int | None = 3600  # kill a run after this long without agent output
     approvals: bool = False  # owners' Claude runs ask before permission-requiring actions
     claude_projects_dir: Path = Path("~/.claude/projects")
+    # Owners' private chats with the bot run in this folder (JSON "direct_messages": {"path": ...}); None: off.
+    direct_path: Path | None = None
 
     def profile(self, name: str) -> AgentProfile:
         for profile in self.profiles:
@@ -217,6 +222,22 @@ def _parse_bindings(raw: dict) -> tuple[FolderBinding, ...]:
     return tuple(bindings)
 
 
+def _parse_direct(raw: dict) -> Path | None:
+    """The folder of owners' private chats with the bot, from `"direct_messages": {"path": ...}`; None when off."""
+    value = raw.get("direct_messages")
+    if value is None or value is False:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError('direct_messages 必须是对象，例如 {"path": "~/feishu-scratch"}')
+    path = str(value.get("path") or "").strip()
+    if not path:
+        raise ValueError("direct_messages.path 不能为空：私聊任务在这个目录里运行")
+    folder = _expand_path(path)
+    if not folder.is_dir():
+        raise ValueError(f"direct_messages 目录不存在：{folder}")
+    return folder
+
+
 def _parse_profiles(raw: dict) -> tuple[AgentProfile, ...]:
     """Built-in claude/codex/cursor profiles, overridden or extended by the user's profiles."""
     # api_profiles is the pre-0.2 name; agent_profiles wins when both are present.
@@ -271,6 +292,9 @@ def unknown_keys(raw: dict) -> list[str]:
     for index, item in enumerate(raw.get("folders") or []):
         if isinstance(item, dict):
             unknown.extend(f"folders[{index}].{key}" for key in item if key not in FOLDER_KEYS)
+    direct = raw.get("direct_messages")
+    if isinstance(direct, dict):
+        unknown.extend(f"direct_messages.{key}" for key in direct if key not in DIRECT_KEYS)
     return unknown
 
 
@@ -361,4 +385,5 @@ def load_config(
         idle_timeout_seconds=idle_timeout,
         approvals=approvals,
         claude_projects_dir=_expand_path(_string(raw, "claude_projects_dir", "~/.claude/projects")),
+        direct_path=_parse_direct(raw),
     )

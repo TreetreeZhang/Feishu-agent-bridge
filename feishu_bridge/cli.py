@@ -206,11 +206,12 @@ def command_run(args: argparse.Namespace, env: Env) -> int:
                 bridge.project_creator = project_creator(config, config_path, env)
                 bridge.watch_config(config_path)  # groups added by `feishu-bridge add` work without a restart
                 LOGGER.info(
-                    "bridge 启动：%d 个文件夹，默认 profile %s，主人 %d 人，沙箱%s",
+                    "bridge 启动：%d 个文件夹，默认 profile %s，主人 %d 人，沙箱%s，私聊%s",
                     len(config.bindings),
                     config.default_profile,
                     len(config.write_senders),
                     "关闭" if config.disable_agent_sandbox else "开启",
+                    f"开启（{config.direct_path}）" if config.direct_path else "关闭",
                 )
                 bridge.mirror.start()
                 try:
@@ -377,10 +378,10 @@ def command_check(args: argparse.Namespace, env: Env) -> int:
                 configured = _short(config.bot_open_id)
                 checks.fail(f"配置的 bot_open_id {configured} 与 lark-cli 的机器人 {_short(bot)} 不一致")
 
+    owner = ""  # the lark-cli user, who becomes the owner at startup when none is configured
     if config.write_senders:
         checks.ok(f"主人：{len(config.write_senders)} 人（{', '.join(sorted(map(_short, config.write_senders)))}）")
     else:
-        owner = ""
         if lark_path:
             try:
                 owner = env.detect_user(config.lark_cli)
@@ -411,6 +412,12 @@ def command_check(args: argparse.Namespace, env: Env) -> int:
             checks.info(f"{label}：未安装（可选）")
     model = f"，模型 {default.model}" if default.model else ""
     checks.info(f"默认 profile：{default.name}（{default.agent}{model}）；话题里 /use 切换")
+    if config.direct_path is None:
+        checks.info('私聊：关闭（配置 "direct_messages": {"path": "<目录>"} 后，主人可以直接私聊机器人派任务）')
+    elif config.write_senders or owner:
+        checks.ok(f"私聊：开启，主人私聊机器人的任务在 {config.direct_path} 运行，其他人的私聊不处理")
+    else:
+        checks.warn(f"私聊：已配置 {config.direct_path}，但没有主人，所以没人能用")
 
     def lookup(chat_id: str) -> dict | lark.LarkError:
         try:

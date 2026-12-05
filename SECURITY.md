@@ -8,7 +8,11 @@ share agent context; do not mix mutually untrusted users in one topic.
 
 ## Authorization
 
-- Only bound chats and messages mentioning the bot are handled.
+- Only bound chats and messages mentioning the bot are handled, plus owners' private
+  chats with the bot when `direct_messages` is set (no mention needed there). Private
+  messages from anyone else are ignored, and with no owner known nobody can use them.
+  Those runs are owner runs in the `direct_messages` folder, with the same access as
+  in a bound chat.
 - `folders[].allowed_senders`, when nonempty, restricts all bridge commands and
   requests in that chat. An empty or omitted list allows any sender in the chat.
 - Owners (`owners`, legacy `write_senders`) get write execution and profile/model

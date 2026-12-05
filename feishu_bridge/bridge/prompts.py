@@ -41,12 +41,23 @@ def build_prompt(
         permission = "你可以按请求修改工作目录并运行验证。"
     if outbox is not None:
         permission += outbox_prompt(outbox)
-    prefix = (
-        f"你正在处理工作目录 {binding.path}。这是一个由飞书话题驱动的编码代理 session。"
-        f"{permission}直接完成用户请求，必要时检查仓库和运行验证；回复应简洁说明完成情况（飞书支持 Markdown）。\n\n"
-        if is_new
-        else f"继续当前 session。{permission}处理下面来自飞书话题的新消息：\n\n"
-    )
+    # A private chat runs in a scratch folder rather than a project, so say so.
+    if binding.direct:
+        source = "飞书私聊"
+        where = (
+            f"你正在处理工作目录 {binding.path}（主人私聊用的临时目录，任务需要时也可以用其他位置）。"
+            "这是一个由主人和机器人的飞书私聊驱动的 agent session。"
+        )
+    else:
+        source = "飞书话题"
+        where = f"你正在处理工作目录 {binding.path}。这是一个由飞书话题驱动的编码代理 session。"
+    if is_new:
+        prefix = (
+            f"{where}{permission}直接完成用户请求，必要时检查仓库和运行验证；"
+            "回复应简洁说明完成情况（飞书支持 Markdown）。\n\n"
+        )
+    else:
+        prefix = f"继续当前 session。{permission}处理下面来自{source}的新消息：\n\n"
     marker = f"[feishu-bridge-origin:{origin}]\n" if origin else ""
     return marker + prefix + text.strip()
 

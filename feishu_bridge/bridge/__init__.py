@@ -51,6 +51,7 @@ class Bridge(Routing, ControlCommands, TopicCommands, AgentRuns, Resumption, App
         if self._is_control(incoming):
             self.handle_control(event)
             return
+        self._remember_direct_chat(incoming)
         self._handle_incoming(incoming)
 
     def _handle_incoming(self, incoming: Incoming, *, claim_id: str = "", react: bool = True) -> None:

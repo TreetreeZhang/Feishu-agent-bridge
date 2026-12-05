@@ -1,4 +1,8 @@
-"""Which Feishu events the bridge handles (bot mentioned, bound chat, allowed sender) and how they are routed."""
+"""Which Feishu events the bridge handles and how they are routed.
+
+Group messages: the bot is mentioned (or it is a reply in a topic it works in), the chat is bound, the sender allowed.
+Private chats with the bot (chat_type "p2p"): from an owner, when `direct_messages` is set; no mention needed.
+"""
 
 from __future__ import annotations
 
@@ -54,9 +58,10 @@ class Routing(BridgeCore):
         if event.get("sender_type") == "bot":
             return None
         bot_mentions = self._bot_mentions(event)
+        direct = event.get("chat_type") == "p2p"
         # Without an @ only replies in an active topic count (needs the receive-all-group-messages scope),
         # and those arrive for every group the bot is in, so their rejections are logged at DEBUG.
-        log = LOGGER.info if bot_mentions else LOGGER.debug
+        log = LOGGER.info if bot_mentions or direct else LOGGER.debug
         message_id = str(event.get("message_id") or event.get("id") or "")
         chat_id = str(event.get("chat_id") or "")
         sender_id = str(event.get("sender_id") or "")
@@ -64,14 +69,17 @@ class Routing(BridgeCore):
         if not message_id or not chat_id or not content:
             LOGGER.debug("skipping incomplete event: %s", event)
             return None
-        binding = self.binding_for(chat_id)
+        binding = self.direct_binding(chat_id) if direct else self.binding_for(chat_id)
         if binding is None:
-            log("ignoring message from unbound chat: %s", chat_id)
+            if direct:
+                log("ignoring private message: direct_messages is off (or no owners are known)")
+            else:
+                log("ignoring message from unbound chat: %s", chat_id)
             return None
         if not sender_id or (binding.allowed_senders and sender_id not in binding.allowed_senders):
             log("ignoring unauthorized sender in chat %s", chat_id)
             return None
-        if not bot_mentions and not self._in_active_topic(event, content):
+        if not bot_mentions and not direct and not self._in_active_topic(event, content):
             LOGGER.debug("ignoring message without a mention of the bridge bot")
             return None
         tokens = []

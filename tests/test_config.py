@@ -165,6 +165,24 @@ class ProfileTests(ConfigCase):
 
 
 class LegacyAndOwnerTests(ConfigCase):
+    def test_direct_messages(self) -> None:
+        self.assertIsNone(self.load(self.minimal()).direct_path)
+        self.assertIsNone(self.load(self.minimal(direct_messages=None)).direct_path)
+        scratch = self.folder / "scratch"
+        scratch.mkdir()
+        config = self.load(self.minimal(direct_messages={"path": str(scratch)}))
+        self.assertEqual(config.direct_path, scratch.resolve())
+        self.assertEqual(len(config.bindings), 1)  # not a folder binding
+        for value, message in (
+            ("~/scratch", "必须是对象"),
+            ({}, "不能为空"),
+            ({"path": str(self.folder / "missing")}, "目录不存在"),
+        ):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, message):
+                self.load(self.minimal(direct_messages=value))
+        raw = self.minimal(direct_messages={"path": str(scratch), "profle": "quick"})
+        self.assertEqual(unknown_keys(raw), ["direct_messages.profle"])
+
     def test_owners_and_legacy_write_senders(self) -> None:
         self.assertEqual(self.load(self.minimal(owners=["ou_a"])).write_senders, frozenset({"ou_a"}))
         self.assertEqual(self.load(self.minimal(write_senders=["ou_b"])).write_senders, frozenset({"ou_b"}))

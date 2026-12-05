@@ -165,11 +165,32 @@ class BridgeCore:
             LOGGER.warning("approvals are on for a folder but the approval service did not start; restart the bridge")
 
     def binding_for(self, chat_id: str) -> FolderBinding | None:
+        """The folder of a bound group, or of an owner's private chat the bridge has answered before."""
         self.refresh_bindings()
         for binding in self.config.bindings:
             if binding.chat_id == chat_id:
                 return binding
+        if self.config.direct_path is not None and self.store.is_direct_chat(chat_id):
+            return self.direct_binding(chat_id)
         return None
+
+    def direct_binding(self, chat_id: str) -> FolderBinding | None:
+        """A private chat with the bot: the direct_messages folder, for owners only; None when that is off.
+
+        Without owners nobody may use it (an empty allowed_senders would let everyone in).
+        """
+        path, owners = self.config.direct_path, self.config.write_senders
+        if path is None or not owners or not chat_id:
+            return None
+        return FolderBinding(path, chat_id, frozenset(owners), direct=True)
+
+    def _remember_direct_chat(self, incoming: Incoming) -> None:
+        """Note a private chat once its message is handled; its card clicks and resumes carry no chat type."""
+        if incoming.binding.direct:
+            try:
+                self.store.remember_direct_chat(incoming.chat_id, incoming.sender_id)
+            except Exception:  # noqa: BLE001 - the message itself is still handled
+                LOGGER.warning("failed to remember private chat %s", incoming.chat_id, exc_info=True)
 
     def runner_for(self, agent: str) -> AgentRunner:
         name = agent or "codex"

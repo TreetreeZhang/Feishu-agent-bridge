@@ -79,12 +79,28 @@ feishu-bridge install-service            # 安装并启动 systemd 用户服务
 `cd ~/projects/my-repo && claude --resume <id>` 的命令（`/status` 里也有），在终端执行就能接着同一个 session 工作；反过来，用 `/sessions` + `/follow` 可以把本机会话接到话题里继续，见[在飞书跟踪本地会话](#在飞书跟踪本地会话)。
 同一 session 不要两端同时操作。
 
+## 私聊机器人
+
+不想为一件小事建群时，可以直接私聊机器人派任务（查资料、发消息、跑个脚本之类）。在配置里指定一个工作目录即可开启：
+
+```json
+{ "direct_messages": { "path": "~/feishu-scratch" } }
+```
+
+- **只认主人**：其他人私聊机器人一律不处理，也不回复。
+- 不用 @：直接发消息就交给 agent。每条新消息开一个新 session，机器人在这条消息的话题里回复；
+  在那个话题里接着回复就是继续同一个 session。
+- agent 在 `path` 目录里运行，权限和主人在群里一样（可写；开了审批就照样审批）；指令、按钮、图片和文件也都能用。
+- 改了 `direct_messages` 要重启服务；目录要先建好。应用需要 `im:message.p2p_msg:readonly`（读取用户发给机器人的单聊消息），
+  `lark-cli event consume im.message.receive_v1 --as bot --dry-run` 显示 `scopes_granted: ok` 即可。
+
 ## 权限
 
 | 谁 | 能做什么 |
 | --- | --- |
 | 主人（`owners`，默认是 `lark-cli` 登录的用户） | 改代码、跑命令、切换 agent 和模型 |
 | 群里其他成员 | 只读：读代码、回答问题，不能修改文件 |
+| 私聊机器人的人 | 只有主人会被处理（开启 `direct_messages` 时），其他人的私聊直接忽略 |
 
 - Claude 的只读通过工具限制实现：只保留读文件、搜索和查网页，文件访问限定在该仓库目录内，
   不加载用户的 MCP 服务和 Claude 设置文件；不依赖系统沙箱。
@@ -137,6 +153,7 @@ feishu-bridge install-service            # 安装并启动 systemd 用户服务
 | `claude_cli` / `codex_cli` / `cursor_cli` / `lark_cli` | 命令名 | CLI 路径；systemd 下找不到时填绝对路径 |
 | `disable_agent_sandbox` | `"auto"` | 是否跳过 Codex/Cursor 的 bwrap 沙箱；`auto` 按本机探测结果决定 |
 | `bot_open_id` | 自动探测 | 机器人 open_id |
+| `direct_messages` | 关闭 | `{"path": "<目录>"}`：主人可以私聊机器人派任务，在这个目录里运行，见[私聊机器人](#私聊机器人) |
 
 服务运行时改了配置文件里的 `folders`（`feishu-bridge add` 新加的群、手动增删目录、`allowed_senders`、
 `approvals`），几秒内自动生效，不用重启；文件写错时保留原来的绑定，日志里有警告。其他配置项改了要重启服务；
