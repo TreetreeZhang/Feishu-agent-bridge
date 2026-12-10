@@ -362,8 +362,11 @@ class ControlCommands(BridgeCore):
         with self.follow_lock:
             if self.store.session_owner(thread_id, "claude", ""):
                 raise ValueError(f"「{escape_markdown(title)}」已有话题在跟踪，请到那个话题里继续")
-            offset, state = self.mirror.transcripts.snapshot(path)
+            # The topic starts with the latest local turns; the mirror posts them on its next poll.
+            offset, state, history, more = self.mirror.transcripts.recent(path)
             intro = FOLLOW_INTRO.format(title=escape_markdown(title))
+            if history:
+                intro += f"\n\n先补上{'最近' if more else '之前'}的 {history} 轮对话。"
             root_id = send(incoming.chat_id, intro, f"follow-{incoming.message_id}")
             if not root_id:
                 raise RuntimeError("新建话题失败：飞书没有返回消息 ID")

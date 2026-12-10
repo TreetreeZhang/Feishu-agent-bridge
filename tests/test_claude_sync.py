@@ -20,6 +20,7 @@ from feishu_bridge.bridge import Bridge
 from feishu_bridge.config import AgentProfile
 from feishu_bridge.runners import AgentResult
 from feishu_bridge.sync import (
+    HISTORY_TURNS,
     MAX_LINE_BYTES,
     ClaudeTurnState,
     TurnState,
@@ -365,31 +366,49 @@ class FollowTests(unittest.TestCase):
         self.assertIn("没有本机交互式 Claude 会话", self.control("/sessions"))
         self.assertIn("先 @我 `/sessions`", self.control("/follow 1"))
 
-    def test_follow_creates_topic_and_mirrors_only_new_turns(self) -> None:
+    def test_follow_creates_topic_with_the_history_then_mirrors_new_turns(self) -> None:
         reply = self.follow()
         self.assertIn("✅ 已在新话题跟踪「会话标题」", reply)
         chat_id, intro, key = self.sent[0]
         self.assertEqual(chat_id, "oc_chat")
         self.assertTrue(intro.startswith("📎 本地会话「会话标题」\n\n"))
+        self.assertTrue(intro.endswith("\n\n先补上之前的 1 轮对话。"))
         self.assertTrue(key.startswith("follow-om_"))
         session = self.bridge.store.get_session("oc_chat:om_topic1")
         self.assertEqual(
             (session.agent, session.profile, session.thread_id, session.root_id), ("claude", "claude", SID, "om_topic1")
         )
+        self.poll()  # the turn from before /follow
+        self.assertEqual(self.synced(), [("om_topic1", "**本地用户**\n\n历史问题 secret\n\n**Claude**\n\n历史回答")])
         link = self.bridge.store.get_sync_link("oc_chat:om_topic1")
         self.assertEqual(link["offset"], self.local.path.stat().st_size)
-        self.poll()
-        self.assertEqual(self.synced(), [])
         self.local.local_turn("新的本地问题", "新的本地回答")
         self.poll()
-        [(target, text)] = self.synced()
+        target, text = self.synced()[-1]
         self.assertEqual(target, "om_topic1")
         self.assertEqual(text, "**本地用户**\n\n新的本地问题\n\n**Claude**\n\n新的本地回答")
-        self.assertNotIn("secret", str(self.lark.replies))
         # A restarted bridge resumes from the stored cursor.
         bridge = Bridge(self.config, self.bridge.store, self.runners, self.lark)
         bridge.mirror.poll(bridge.store.get_sync_link("oc_chat:om_topic1"))
-        self.assertEqual(len(self.synced()), 1)
+        self.assertEqual(len(self.synced()), 2)
+
+    def test_follow_brings_only_the_latest_turns(self) -> None:
+        for index in range(HISTORY_TURNS + 2):  # plus the one from setUp
+            self.local.local_turn(f"问题 {index}", f"回答 {index}")
+        self.follow(SID)
+        self.assertTrue(self.sent[0][1].endswith(f"\n\n先补上最近的 {HISTORY_TURNS} 轮对话。"))
+        self.poll()
+        texts = [text for _, text in self.synced()]
+        self.assertEqual(len(texts), HISTORY_TURNS)
+        self.assertIn("问题 2", texts[0])
+        self.assertIn(f"问题 {HISTORY_TURNS + 1}", texts[-1])
+
+    def test_follow_without_local_turns_starts_at_the_end(self) -> None:
+        empty = Transcript(self.projects, self.folder, OTHER)
+        empty.sdk_turn("bridge prompt", "bridge answer")  # the bridge's own runs are not history to repost
+        self.follow(OTHER)
+        self.assertNotIn("先补上", self.sent[0][1])
+        self.assertEqual(self.bridge.store.get_sync_link("oc_chat:om_topic1")["offset"], empty.path.stat().st_size)
 
     def test_follow_uses_the_default_profile_when_it_is_claude(self) -> None:
         self.bridge.config = make_config(
@@ -433,6 +452,7 @@ class FollowTests(unittest.TestCase):
 
         self.runners["claude"] = ResumingClaude("claude")
         self.follow()
+        self.poll()  # the turn from before /follow
         local.local_turn("本地先问", "本地先答")
         self.topic("话题里接着问")
         request = self.runners["claude"].requests[-1]
@@ -440,7 +460,7 @@ class FollowTests(unittest.TestCase):
         self.assertTrue(request.prompt.startswith("[feishu-bridge-origin:"))
         self.assertIn("话题里接着问", request.prompt)
         self.poll()
-        texts = [text for _, text in self.synced()]
+        texts = [text for _, text in self.synced()][1:]  # after the turn from before /follow
         self.assertEqual(texts, ["**本地用户**\n\n本地先问\n\n**Claude**\n\n本地先答"])
         answers = [key for _, text, key in self.lark.replies if "bridge answer" in text]
         self.assertEqual(len(answers), 1)
@@ -476,6 +496,7 @@ class FollowTests(unittest.TestCase):
     def test_follow_during_a_local_turn_mirrors_it_when_done(self) -> None:
         self.local.write(self.local.human("正在进行的问题"), self.local.block("tool_use"))
         self.follow(SID)
+        self.poll()  # the earlier turn; the open one waits
         self.assertTrue(json.loads(self.bridge.store.get_sync_link("oc_chat:om_topic1")["state"])["active"])
         self.local.write(self.local.block("text", "进行中的回答", "m5"), self.local.system("turn_duration"))
         self.poll()

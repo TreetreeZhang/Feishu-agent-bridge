@@ -331,6 +331,8 @@ CLAUDE_SCAN_LINES = 2000
 SLUG_LIMIT = 200
 ENDS_BYTES = 256 * 1024  # head/tail read for /sessions
 SNAPSHOT_TAIL_BYTES = 8 * 1024 * 1024  # tail scanned for the open turn when linking a session
+HISTORY_TURNS = 10  # completed local turns /follow posts before mirroring new ones
+HISTORY_TAIL_BYTES = 32 * 1024 * 1024  # tail /follow scans for them
 TITLE_CHARS = 40
 
 
@@ -543,6 +545,32 @@ class ClaudeTranscripts:
                 offset = entry[0]
                 state.consume(entry[1])
         return offset, state
+
+    @staticmethod
+    def recent(path: Path, turns: int = HISTORY_TURNS) -> tuple[int, ClaudeTurnState, int, bool]:
+        """Where mirroring starts so the last `turns` completed local turns are posted first.
+
+        Returns (offset, state, count, more): `count` turns follow from `offset`, `more` says earlier ones were left
+        out. Only the file's tail is scanned; with no completed turn there this is the snapshot (EOF, open turn).
+        """
+        ends: list[int] = []  # offsets right after each completed local turn
+        state = ClaudeTurnState()
+        with path.open("rb") as stream:
+            start = max(0, stream.seek(0, 2) - HISTORY_TAIL_BYTES)
+            stream.seek(start)
+            if start and not _skip_partial_line(stream):
+                return start, state, 0, False
+            first = offset = stream.tell()
+            while (entry := read_record(stream, skip_oversize=True)) is not None:
+                offset = entry[0]
+                if state.consume(entry[1]):
+                    ends.append(offset)
+        if not ends:
+            return offset, state, 0, False
+        # A completed turn resets the state, so a fresh one matches it at every turn boundary.
+        if len(ends) > turns:
+            return ends[-turns - 1], ClaudeTurnState(), turns, True
+        return first, ClaudeTurnState(), len(ends), first > 0
 
 
 class CodexRollouts:

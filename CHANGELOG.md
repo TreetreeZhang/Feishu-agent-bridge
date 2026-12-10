@@ -16,6 +16,12 @@
   session over, first post a short "🔁 重试上一条请求" / "🔀 切换到 …" reply that the run's status card follows. Without
   the `card.action.trigger` callback these commands send the text command list, as `/help` did before.
 
+### Changed
+
+- `/follow` starts the new topic with the local session's latest turns (up to 10, each your prompt and Claude's final
+  reply), so the conversation so far is there; the intro says how many. Before, only turns after `/follow` were
+  mirrored. `/sync on` still resumes from the current position.
+
 ## 0.5.0
 
 ### Added
