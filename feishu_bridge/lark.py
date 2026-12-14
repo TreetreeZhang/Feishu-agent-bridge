@@ -11,6 +11,9 @@ Facts this module relies on (verified 2026-11 against lark-cli 1.0.92 and the Fe
 - Interactive cards (see cards.py) are sent with `+messages-reply --msg-type interactive --content <JSON>`
   and updated with `im messages patch` (PATCH); card updates have no documented edit-count cap, only
   14 days, 5 updates/s per message and 30 KB (open.feishu.cn, 更新应用发送的消息卡片).
+- A failed call exits non-zero and prints `{"ok": false, "error": {"type": ..., ...}}` to stderr; `type` is
+  "network" when Feishu could not be reached (DNS, TLS handshake timeout, EOF; also for the token request) and
+  "api" with a `code` when Feishu answered with an error (lark-cli 1.0.92, checked 2026-12).
 """
 
 from __future__ import annotations
@@ -33,6 +36,7 @@ EDIT_REFUSED_CODES = frozenset({230072, 230075})  # edit cap reached / edit wind
 CARD_REFUSED_CODES = frozenset({230011, 230031, 230110})  # recalled / older than 14 days / deleted
 RATE_LIMIT_CODES = frozenset({230020, 99991400})
 MAX_IDEMPOTENCY_KEY = 50
+NETWORK_RETRY_DELAYS = (2.0, 5.0, 15.0)  # pauses before each retry of a call that could not reach Feishu
 
 Runner = Callable[..., "subprocess.CompletedProcess[str]"]
 
@@ -56,11 +60,15 @@ class CardMessenger(Protocol):
 
 
 class LarkError(RuntimeError):
-    """A lark-cli call failed; `code` is the Feishu error code when one was reported."""
+    """A lark-cli call failed; `code` is the Feishu error code when one was reported.
 
-    def __init__(self, message: str, code: int | None = None) -> None:
+    `kind` is lark-cli's error type ("network", "api", "validation", ...), "" when it gave none.
+    """
+
+    def __init__(self, message: str, code: int | None = None, kind: str = "") -> None:
         super().__init__(message)
         self.code = code
+        self.kind = kind
 
 
 def json_text(value: Any) -> str:
@@ -124,6 +132,13 @@ def _decode(stdout: str) -> Any:
     return None
 
 
+def _error_kind(envelope: Any) -> str:
+    """The `error.type` of a lark-cli JSON envelope ("network", "api", ...), or "" when it has none."""
+    error = envelope.get("error") if isinstance(envelope, dict) else None
+    kind = error.get("type") if isinstance(error, dict) else None
+    return kind if isinstance(kind, str) else ""
+
+
 def _call(cli: str, args: Sequence[str], *, run: Runner = subprocess.run, timeout: float = 30) -> dict[str, Any]:
     """Run lark-cli and return the decoded output (the `data` member when present)."""
     command = [cli, *args]
@@ -142,12 +157,13 @@ def _call(cli: str, args: Sequence[str], *, run: Runner = subprocess.run, timeou
             raise LarkError(
                 f"{error.get('message') or json_text(error)}" + (f"（{code}）" if code else ""),
                 int(code) if isinstance(code, int) else None,
+                _error_kind(envelope),
             )
         message = json_text(error or envelope.get("msg") or envelope)
-        raise LarkError(message, _error_code(message))
+        raise LarkError(message, _error_code(message), _error_kind(envelope))
     if result.returncode != 0:
         message = result.stderr.strip() or result.stdout.strip() or "lark-cli failed"
-        raise LarkError(message, _error_code(message))
+        raise LarkError(message, _error_code(message), _error_kind(_decode(result.stderr)))
     if envelope is None:
         if result.stdout.strip():
             raise LarkError("lark-cli returned invalid JSON")
@@ -182,15 +198,44 @@ def prepare_markdown(text: str) -> str:
 
 class SubprocessLark:
     def __init__(
-        self, cli: str, identity: str, *, run: Runner = subprocess.run, sleep: Callable[[float], None] = time.sleep
+        self,
+        cli: str,
+        identity: str,
+        *,
+        run: Runner = subprocess.run,
+        sleep: Callable[[float], None] = time.sleep,
+        network_retry_delays: Sequence[float] = NETWORK_RETRY_DELAYS,
     ) -> None:
         self.cli = cli
         self.identity = identity
         self.run = run
         self.sleep = sleep
+        self.network_retry_delays = tuple(network_retry_delays)
 
     def _run(self, args: list[str]) -> dict[str, Any]:
-        return _call(self.cli, [*args, "--as", self.identity, "--format", "json"], run=self.run)
+        """Run one lark-cli call; one that could not reach Feishu is retried after each of `network_retry_delays`.
+
+        Every attempt sends the same arguments, so a reply that did go through keeps its idempotency key and is
+        not duplicated. Other errors are raised at once.
+        """
+        command = [*args, "--as", self.identity, "--format", "json"]
+        attempts = len(self.network_retry_delays) + 1
+        for attempt, delay in enumerate(self.network_retry_delays, start=1):
+            try:
+                return _call(self.cli, command, run=self.run)
+            except LarkError as exc:
+                if exc.kind != "network":
+                    raise
+                LOGGER.warning(
+                    "lark-cli %s could not reach Feishu (attempt %d/%d); retrying in %gs: %s",
+                    " ".join(args[:2]),
+                    attempt,
+                    attempts,
+                    delay,
+                    " ".join(str(exc).split())[:400],
+                )
+            self.sleep(delay)
+        return _call(self.cli, command, run=self.run)
 
     def reply(self, message_id: str, text: str, idempotency_key: str) -> str:
         key = _short_key(idempotency_key)

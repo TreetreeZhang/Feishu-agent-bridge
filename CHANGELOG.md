@@ -22,6 +22,13 @@
   reply), so the conversation so far is there; the intro says how many. Before, only turns after `/follow` were
   mirrored. `/sync on` still resumes from the current position.
 
+### Fixed
+
+- A brief network failure no longer drops a request. Feishu calls that cannot reach Feishu (lark-cli reports a
+  `network` error: DNS, TLS handshake timeout, EOF) are retried three times, after 2, 5 and 15 seconds, with the same
+  idempotency key, so a reply that did go through is not sent twice. Before, one failed call could end the run, for
+  example before the agent even started, and only a "处理失败" notice came back. Other errors are still raised at once.
+
 ## 0.5.0
 
 ### Added

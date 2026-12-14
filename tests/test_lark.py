@@ -57,6 +57,12 @@ def api_error(code, message="bad"):
     return completed(json.dumps({"ok": False, "error": {"type": "api", "code": code, "message": message}}), 1)
 
 
+def network_error(message='API call failed: Post "https://accounts.feishu.cn/oauth/v3/token": EOF'):
+    """What lark-cli 1.0.92 prints (to stderr, exit 4) when Feishu cannot be reached."""
+    error = {"type": "network", "subtype": "transport", "message": message}
+    return completed("", 4, json.dumps({"ok": False, "identity": "bot", "error": error}, indent=2))
+
+
 class FakeClock:
     def __init__(self):
         self.now = 1000.0
@@ -229,6 +235,37 @@ class SubprocessLarkTests(unittest.TestCase):
         run = FakeRun(FileNotFoundError("lark-cli"))
         with self.assertRaisesRegex(LarkError, "找不到 lark-cli"):
             SubprocessLark("lark-cli", "bot", run=run).edit("om_x", "x")
+
+    def test_network_errors_are_retried_with_the_same_arguments(self):
+        sleeps = []
+        run = FakeRun(network_error(), network_error(), ok({"message_id": "om_new"}))
+        lark = SubprocessLark("lark-cli", "bot", run=run, sleep=sleeps.append)
+        with self.assertLogs("feishu_bridge.lark", "WARNING") as logs:
+            self.assertEqual(lark.reply("om_src", "**x**", "key-1"), "om_new")
+        self.assertEqual(len(run.commands), 3)
+        self.assertTrue(all(command == run.commands[0] for command in run.commands))  # same Markdown, same key
+        self.assertIn("--markdown=**x**", run.commands[0])
+        self.assertEqual(sleeps, [2.0, 5.0])
+        self.assertIn("attempt 1/4", logs.output[0])
+
+    def test_network_error_is_raised_after_the_last_retry(self):
+        sleeps = []
+        run = FakeRun(network_error(), network_error(), network_error())
+        lark = SubprocessLark("lark-cli", "bot", run=run, sleep=sleeps.append, network_retry_delays=(1, 3))
+        with self.assertLogs("feishu_bridge.lark", "WARNING"), self.assertRaises(LarkError) as caught:
+            lark.edit("om_x", "x")
+        self.assertEqual(caught.exception.kind, "network")
+        self.assertEqual(len(run.commands), 3)
+        self.assertEqual(sleeps, [1, 3])
+
+    def test_other_errors_are_not_retried(self):
+        for result, kind in ((api_error(230072), "api"), (completed("", 1, "boom"), "")):
+            sleeps = []
+            run = FakeRun(result)
+            with self.assertRaises(LarkError) as caught:
+                SubprocessLark("lark-cli", "bot", run=run, sleep=sleeps.append).edit("om_x", "x")
+            self.assertEqual(caught.exception.kind, kind)
+            self.assertEqual((len(run.commands), sleeps), (1, []))
 
 
 class DetectionTests(unittest.TestCase):
