@@ -92,10 +92,12 @@ class CostCommandTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.folder = Path(temp.name)
-        self.other = self.folder / "robot"
+        # Fixed names: the report escapes Markdown, so a random temporary name with "_" would read differently.
+        self.project, self.other = self.folder / "webapp", self.folder / "robot_lab"
+        self.project.mkdir()
         self.other.mkdir()
         bindings = (
-            FolderBinding(self.folder, "oc_chat", frozenset()),
+            FolderBinding(self.project, "oc_chat", frozenset()),
             FolderBinding(self.other, "oc_robot", frozenset()),
         )
         self.bridge, _, self.lark = make_bridge(make_config(self.folder, bindings=bindings))
@@ -106,17 +108,17 @@ class CostCommandTests(unittest.TestCase):
 
     def test_report_totals_by_project_and_model_and_names_the_dearest_runs(self) -> None:
         store = self.bridge.store
-        store.record_run(stat(self.folder, cost_usd=1.5, request="小改动"))
+        store.record_run(stat(self.project, cost_usd=1.5, request="小改动"))
         codex = {"agent": "codex", "profile": "codex", "model": "gpt-x"}
         store.record_run(stat(self.other, cost_usd=4.25, request="大重构", **codex))
         store.record_run(stat(self.other, direct=1, cost_usd=0.004, request="查日程"))
-        store.record_run(stat(self.folder, cost_usd=None, outcome="failed", request="失败了"))
-        store.record_run(stat(self.folder, cost_usd=9.0, ended_at=time.time() - 8 * 86400, request="上周的"))
+        store.record_run(stat(self.project, cost_usd=None, outcome="failed", request="失败了"))
+        store.record_run(stat(self.project, cost_usd=9.0, ended_at=time.time() - 8 * 86400, request="上周的"))
         report = self.cost()
         self.assertIn("最近 7 天", report)
         self.assertIn("合计 **$5.75**，运行 4 次（1 次没有花费数据", report)
         projects = report.split("**按项目**")[1].split("**按模型**")[0]
-        self.assertLess(projects.index("robot：$4.25 · 1 次"), projects.index(f"{self.folder.name}：$1.50 · 2 次"))
+        self.assertLess(projects.index("robot\\_lab：$4.25 · 1 次"), projects.index("webapp：$1.50 · 2 次"))
         self.assertIn("私聊：$0.004 · 1 次", projects)
         self.assertIn("codex · gpt-x：$4.25 · 1 次", report)
         self.assertIn("claude · 默认模型：$1.50 · 3 次", report)
