@@ -4,6 +4,12 @@
 
 ### Added
 
+- Member documents: with `"member_docs": true` on a folder, other members' (read-only) Claude runs there also get two
+  Feishu document tools, served by a local MCP server the bridge configures (`feishu_bridge.mcp_docs`): `read_doc`
+  reads a document as the bot, and `update_doc` edits a docx as the bot only after checking its owner. The
+  requester's own documents can be edited; an owner's document needs an owner's `/ok` in the topic (the approval
+  request @-mentions the owners); anyone else's document, a non-docx target or an unknown owner is refused. Runs keep
+  no Bash or file editing. The approval service now also starts when a folder sets `member_docs`.
 - Private chats: with `"direct_messages": {"path": "<folder>"}`, owners can message the bot directly, without an @.
   Each new message starts a session in that folder, answered in the message's thread; replies in the thread continue
   it. Other people's private messages are ignored. Commands, card buttons, attachments and auto-resume work there as
@@ -28,6 +34,13 @@
   `network` error: DNS, TLS handshake timeout, EOF) are retried three times, after 2, 5 and 15 seconds, with the same
   idempotency key, so a reply that did go through is not sent twice. Before, one failed call could end the run, for
   example before the agent even started, and only a "处理失败" notice came back. Other errors are still raised at once.
+
+### Fixed
+
+- A followed local session whose file disappeared was retried every 2 seconds forever, logging a traceback each
+  time. Failing links now back off (up to 5 minutes) and log now and then; a session file found elsewhere is followed
+  from its end; one that stays missing, or a link that no longer validates, is switched off after 3 tries with one
+  notice in the topic (`/sync on` re-enables it).
 
 ## 0.5.0
 

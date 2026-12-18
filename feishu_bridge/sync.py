@@ -25,13 +25,14 @@ import logging
 import re
 import subprocess
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
-from feishu_bridge.lark import MAX_MESSAGE_CHARS, close_open_fence, neutralize_mentions, split_text
+from feishu_bridge.lark import MAX_MESSAGE_CHARS, close_open_fence, escape_markdown, neutralize_mentions, split_text
 
 LOGGER = logging.getLogger(__name__)
 MAX_LINE_BYTES = 2 * 1024 * 1024
@@ -611,13 +612,28 @@ class CodexRollouts:
 # ------------------------------------------------------------------ mirroring
 
 
+SYNC_GIVE_UP_AFTER = 3  # failures in a row of a link that cannot heal by itself before it is switched off
+SYNC_MAX_BACKOFF_SECONDS = 300.0
+SYNC_OFF_NOTICE = "⚠️ {reason}，已关闭本地→话题同步。{hint}"
+
+
 class SessionMirror:
+    """Mirrors local sessions into their topics, polling every `sync_poll_seconds`.
+
+    A failing link backs off (up to SYNC_MAX_BACKOFF_SECONDS) and is logged now and then, not on every poll.
+    A failure that cannot heal by itself (the session file is gone and not found elsewhere, or no longer passes
+    validation) switches the link off after SYNC_GIVE_UP_AFTER tries, with one notice in the topic.
+    """
+
     def __init__(self, bridge: Any) -> None:
         self.bridge = bridge
         self.rollouts = CodexRollouts(bridge.config.codex_sessions_dir)
         self.transcripts = ClaudeTranscripts(bridge.config.claude_projects_dir)
         self.stop_event = threading.Event()
         self.worker = threading.Thread(target=self._work, name="session-mirror", daemon=True)
+        self.clock: Callable[[], float] = time.monotonic
+        self.failures: dict[str, int] = {}  # session key -> failures in a row
+        self.retry_at: dict[str, float] = {}  # session key -> clock() before which the link is not polled
 
     def start(self) -> None:
         self.worker.start()
@@ -628,19 +644,85 @@ class SessionMirror:
 
     def _work(self) -> None:
         while not self.stop_event.wait(self.bridge.config.sync_poll_seconds):
-            for link in self.bridge.store.list_sync_links():
-                if self.stop_event.is_set():
-                    return
-                try:
-                    with self.bridge._session_lock(link["session_key"], blocking=False) as acquired:
-                        if not acquired:
-                            continue
-                        # A queued /sync off or rebind may have changed the link.
-                        current = self.bridge.store.get_sync_link(link["session_key"])
-                        if current and current["enabled"]:
-                            self.poll(current)
-                except Exception:
-                    LOGGER.exception("session sync failed for topic %s", link["session_key"])
+            self.poll_all()
+
+    def poll_all(self) -> None:
+        """One pass over the enabled links, each under its topic lock (skipped while the topic is busy)."""
+        for link in self.bridge.store.list_sync_links():
+            if self.stop_event.is_set():
+                return
+            key = link["session_key"]
+            if self.clock() < self.retry_at.get(key, 0.0):
+                continue
+            try:
+                with self.bridge._session_lock(key, blocking=False) as acquired:
+                    if not acquired:
+                        continue
+                    # A queued /sync off or rebind may have changed the link.
+                    current = self.bridge.store.get_sync_link(key)
+                    if not current or not current["enabled"]:
+                        continue
+                    try:
+                        self.poll(current)
+                    except Exception as exc:  # noqa: BLE001 - one link must not stop the others
+                        self._failed(key, exc)
+                    else:
+                        self.failures.pop(key, None)
+                        self.retry_at.pop(key, None)
+            except Exception:  # noqa: BLE001 - the lock or the store itself
+                LOGGER.exception("session sync failed for topic %s", key)
+
+    def _failed(self, key: str, exc: Exception) -> None:
+        """Back off; switch the link off once a lasting failure (missing file, invalid link) repeats."""
+        count = self.failures.get(key, 0) + 1
+        self.failures[key] = count
+        lasting = isinstance(exc, (FileNotFoundError, ValueError))
+        if lasting and count >= SYNC_GIVE_UP_AFTER:
+            self.failures.pop(key, None)
+            self.retry_at.pop(key, None)
+            if not (isinstance(exc, FileNotFoundError) and self._relocate(key)):
+                self._switch_off(key, exc)
+            return
+        delay = min(self.bridge.config.sync_poll_seconds * 2**count, SYNC_MAX_BACKOFF_SECONDS)
+        self.retry_at[key] = self.clock() + delay
+        if count == 1:
+            LOGGER.warning("session sync failed for topic %s; retrying in %.0fs", key, delay, exc_info=True)
+        elif count & (count - 1) == 0:  # 2, 4, 8, ... times: a line now and then while it keeps failing
+            LOGGER.warning("session sync for topic %s still failing (%d times): %s", key, count, exc)
+
+    def _relocate(self, key: str) -> bool:
+        """The session file is missing: follow it if the session is found elsewhere (from its end, no replay)."""
+        session = self.bridge.store.get_session(key)
+        binding = self.bridge.binding_for(session.chat_id) if session else None
+        link = self.bridge.store.get_sync_link(key)
+        if session is None or binding is None or link is None:
+            return False
+        try:
+            path = self.find(session, binding.path)
+            if path == Path(link["rollout_path"]).resolve():
+                return True  # it is back
+            offset, state = self.link_target(session, path)
+        except (OSError, ValueError):
+            return False
+        self.bridge.store.save_sync_link(key, path, offset, state)
+        LOGGER.info("session sync for topic %s now follows %s", key, path)
+        return True
+
+    def _switch_off(self, key: str, exc: Exception) -> None:
+        self.bridge.store.disable_sync(key)
+        LOGGER.warning("session sync for topic %s switched off: %s", key, exc)
+        if isinstance(exc, FileNotFoundError):
+            reason = "本地会话文件找不到了（可能被删除或移走）"
+            hint = "如果会话已被删除，这个话题也无法再接着聊，请新开话题；文件恢复后可 @我 `/sync on`。"
+        else:
+            reason = f"本地会话同步出错：{escape_markdown(str(exc))}"
+            hint = "处理好后可 @我 `/sync on` 重新开启。"
+        root_id = key.split(":", 1)[1] if ":" in key else ""
+        digest = hashlib.sha256(f"{key}:{exc}".encode()).hexdigest()[:24]
+        try:
+            self.bridge.lark.reply(root_id, SYNC_OFF_NOTICE.format(reason=reason, hint=hint), f"sync-off-{digest}")
+        except Exception:  # noqa: BLE001 - the link is off either way
+            LOGGER.warning("could not tell topic %s that its sync is off", key, exc_info=True)
 
     # ------------------------------------------------------------- link plumbing
 

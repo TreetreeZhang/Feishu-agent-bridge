@@ -518,6 +518,72 @@ class FollowTests(unittest.TestCase):
         self.poll()
         self.assertIn("恢复之后的回答", self.synced()[-1][1])
 
+    def run_mirror(self, passes: int) -> None:
+        """`passes` mirror passes, each far enough apart that no link is still backing off."""
+        now = [1000.0]
+        self.bridge.mirror.clock = lambda: now[0]
+        for _ in range(passes):
+            self.bridge.mirror.poll_all()
+            now[0] += 3600
+
+    def test_missing_session_file_switches_the_link_off_once(self) -> None:
+        self.follow()
+        self.poll()
+        self.local.path.unlink()
+        with self.assertLogs("feishu_bridge.sync", "WARNING") as logs:
+            self.run_mirror(10)
+        self.assertFalse(self.bridge.store.get_sync_link("oc_chat:om_topic1")["enabled"])
+        notices = [(target, text) for target, text, key in self.lark.replies if key.startswith("sync-off-")]
+        self.assertEqual(len(notices), 1)
+        self.assertEqual(notices[0][0], "om_topic1")
+        self.assertIn("本地会话文件找不到了", notices[0][1])
+        self.assertLessEqual(len(logs.records), 4)  # not one traceback per poll
+        self.assertEqual(self.bridge.store.list_sync_links(), [])
+
+    def test_moved_session_file_is_followed(self) -> None:
+        self.follow()
+        self.poll()
+        moved = self.projects / "renamed-project" / self.local.path.name
+        moved.parent.mkdir()
+        self.local.path.rename(moved)
+        self.local.path = moved
+        self.run_mirror(3)
+        link = self.bridge.store.get_sync_link("oc_chat:om_topic1")
+        self.assertTrue(link["enabled"])
+        self.assertEqual(Path(link["rollout_path"]), moved.resolve())
+        self.local.local_turn("搬家之后", "照常同步")
+        self.run_mirror(1)
+        self.assertIn("照常同步", self.synced()[-1][1])
+        self.assertFalse([key for _, _, key in self.lark.replies if key.startswith("sync-off-")])
+
+    def test_failing_replies_back_off_and_recover(self) -> None:
+        self.follow()
+        self.poll()
+        self.local.local_turn("发不出去", "稍后补发")
+        real_reply, calls = self.lark.reply, []
+
+        def failing_reply(message_id, text, key):
+            calls.append(key)
+            raise RuntimeError("lark-cli could not reach Feishu")
+
+        self.lark.reply = failing_reply
+        now = [1000.0]
+        self.bridge.mirror.clock = lambda: now[0]
+        with self.assertLogs("feishu_bridge.sync", "WARNING"):
+            for _ in range(20):  # a poll every second for 20 s; the wait doubles after each failure (4 s, 8 s, ...)
+                self.bridge.mirror.poll_all()
+                now[0] += 1
+        self.assertEqual(len(calls), 3)  # at 0 s, 4 s and 12 s
+        for _ in range(10):  # a transient failure never switches the link off
+            now[0] += 3600
+            self.bridge.mirror.poll_all()
+        self.assertTrue(self.bridge.store.get_sync_link("oc_chat:om_topic1")["enabled"])
+        self.lark.reply = real_reply
+        now[0] += 3600
+        self.bridge.mirror.poll_all()
+        self.assertIn("稍后补发", self.synced()[-1][1])
+        self.assertNotIn("oc_chat:om_topic1", self.bridge.mirror.failures)
+
     def test_oversize_line_does_not_fail_the_link(self) -> None:
         self.follow()
         with self.local.path.open("ab") as stream:
