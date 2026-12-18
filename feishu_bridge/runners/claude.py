@@ -26,6 +26,7 @@ from feishu_bridge.runners.base import (
     run_streaming,
     step_label,
 )
+from feishu_bridge.runners.scope import MemoryScope
 
 LOGGER = logging.getLogger(__name__)
 
@@ -63,10 +64,18 @@ _TRANSIENT_TYPES = {"overloaded_error", "rate_limit_error", "api_error"}
 class SubprocessClaude:
     name = "claude"
 
-    def __init__(self, cli: str, timeout_seconds: float | None, *, idle_timeout_seconds: float | None = None) -> None:
+    def __init__(
+        self,
+        cli: str,
+        timeout_seconds: float | None,
+        *,
+        idle_timeout_seconds: float | None = None,
+        scope: MemoryScope | None = None,
+    ) -> None:
         self.cli = cli
         self.timeout_seconds = timeout_seconds
         self.idle_timeout_seconds = idle_timeout_seconds
+        self.scope = scope
         self.cancel_event = threading.Event()
 
     def resume_command(self, folder: Path, thread_id: str) -> str:
@@ -115,6 +124,7 @@ class SubprocessClaude:
                 self.cancel_event,
                 idle_timeout_seconds=self.idle_timeout_seconds,
                 run_cancel=request.cancel,
+                scope=self.scope,
             )
         except AgentError as exc:
             # claude exits 1 after an is_error result; that result explains more than the stderr tail.

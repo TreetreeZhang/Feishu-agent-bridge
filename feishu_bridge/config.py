@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import shutil
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -44,6 +45,7 @@ KNOWN_KEYS = frozenset(
         "agent_timeout_seconds",
         "codex_timeout_seconds",
         "idle_timeout_seconds",
+        "agent_memory_max",
         "stream_update_interval_seconds",
         "max_concurrent_tasks",
         "max_pending_events",
@@ -111,6 +113,8 @@ class BridgeConfig:
     claude_projects_dir: Path = Path("~/.claude/projects")
     # Owners' private chats with the bot run in this folder (JSON "direct_messages": {"path": ...}); None: off.
     direct_path: Path | None = None
+    # Memory limit of each agent run, as systemd MemoryMax ("36G", "60%"); None: no limit of its own.
+    agent_memory_max: str | None = None
 
     def profile(self, name: str) -> AgentProfile:
         for profile in self.profiles:
@@ -220,6 +224,24 @@ def _parse_bindings(raw: dict) -> tuple[FolderBinding, ...]:
             raise ValueError(f"chat_id 重复：{binding.chat_id}")
         seen.add(binding.chat_id)
     return tuple(bindings)
+
+
+MEMORY_MAX_PATTERN = re.compile(r"(\d+(?:\.\d+)?)([KMGT]?|%)")
+MEMORY_MAX_UNITS = {"": 1, "K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}
+MEMORY_MAX_MINIMUM = 256 << 20  # less than any agent CLI needs to start
+
+
+def _parse_memory_max(raw: dict) -> str | None:
+    """`agent_memory_max`: a size like "36G" or a share of RAM like "60%"; null or absent: off."""
+    value = raw.get("agent_memory_max")
+    if value is None:
+        return None
+    match = MEMORY_MAX_PATTERN.fullmatch(value.strip().upper()) if isinstance(value, str) else None
+    if match is not None:
+        number, unit = float(match[1]), match[2]
+        if (1 <= number <= 100) if unit == "%" else number * MEMORY_MAX_UNITS[unit] >= MEMORY_MAX_MINIMUM:
+            return match[0]
+    raise ValueError('agent_memory_max 必须是 "36G" 这样的大小（至少 256M）或 "60%" 这样的内存占比（1%–100%）')
 
 
 def _parse_direct(raw: dict) -> Path | None:
@@ -386,4 +408,5 @@ def load_config(
         approvals=approvals,
         claude_projects_dir=_expand_path(_string(raw, "claude_projects_dir", "~/.claude/projects")),
         direct_path=_parse_direct(raw),
+        agent_memory_max=_parse_memory_max(raw),
     )

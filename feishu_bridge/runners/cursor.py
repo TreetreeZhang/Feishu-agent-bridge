@@ -22,6 +22,7 @@ from feishu_bridge.runners.base import (
     run_streaming,
     step_label,
 )
+from feishu_bridge.runners.scope import MemoryScope
 
 LOGGER = logging.getLogger(__name__)
 
@@ -55,11 +56,13 @@ class SubprocessCursor:
         *,
         idle_timeout_seconds: float | None = None,
         disable_sandbox: bool = False,
+        scope: MemoryScope | None = None,
     ) -> None:
         self.cli = cli
         self.timeout_seconds = timeout_seconds
         self.idle_timeout_seconds = idle_timeout_seconds
         self.disable_sandbox = disable_sandbox
+        self.scope = scope
         self.cancel_event = threading.Event()
 
     def resume_command(self, folder: Path, thread_id: str) -> str:
@@ -101,6 +104,7 @@ class SubprocessCursor:
             self.cancel_event,
             idle_timeout_seconds=self.idle_timeout_seconds,
             run_cancel=request.cancel,
+            scope=self.scope,
         )
         if not parser.state.thread_id:
             raise AgentError("Cursor Agent 输出中没有会话 ID")

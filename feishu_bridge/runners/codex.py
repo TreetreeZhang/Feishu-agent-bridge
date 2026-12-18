@@ -26,6 +26,7 @@ from feishu_bridge.runners.base import (
     run_streaming,
     step_label,
 )
+from feishu_bridge.runners.scope import MemoryScope
 
 LOGGER = logging.getLogger(__name__)
 
@@ -44,12 +45,14 @@ class SubprocessCodex:
         *,
         idle_timeout_seconds: float | None = None,
         disable_sandbox: bool = False,
+        scope: MemoryScope | None = None,
     ) -> None:
         self.cli = cli
         self.timeout_seconds = timeout_seconds
         self.idle_timeout_seconds = idle_timeout_seconds
         self.extra_args = extra_args
         self.disable_sandbox = disable_sandbox
+        self.scope = scope
         self.cancel_event = threading.Event()
         # Do not let config-provided flags override the sender's sandbox.
         options = iter(extra_args)
@@ -111,6 +114,7 @@ class SubprocessCodex:
                     self.cancel_event,
                     idle_timeout_seconds=self.idle_timeout_seconds,
                     run_cancel=request.cancel,
+                    scope=self.scope,
                 )
             except AgentError as exc:
                 # A reported error event explains a non-zero exit better than the stderr tail.

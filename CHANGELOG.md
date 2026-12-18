@@ -14,6 +14,12 @@
   run, and every `/use` handover (its summary and the new session together), is now recorded in the `run_stats`
   table with its outcome, cost, turns and timing; runs from before this version are not counted. Runs that failed or
   were stopped, and agents that report no cost, are counted without a cost. The 常用功能 card has a 💰 花费 button.
+- `agent_memory_max` (e.g. `"60%"` or `"36G"`): each agent run gets its own systemd scope with that memory limit (no
+  swap), bound to the bridge service. When a run fills it, the kernel kills the hungriest process in that run only,
+  usually a test or build the agent started, instead of the machine swapping to a halt or the whole service being
+  killed with every other run. Scopes left by an earlier instance (a restart does not reach them) are stopped at
+  startup, before interrupted runs resume. Only under a systemd user service; the startup log and
+  `feishu-bridge check` show whether it is on, and a run killed by signal 9 mentions the limit.
 - 🧰 常用功能 card: a bare @bot, `/menu` (`/菜单`) or `/help` replies with buttons for the topic's common commands
   (📊 状态, ⏹ 停止, 🔁 重试, a 🔀 button per profile, and 📁 已接入项目 / 💻 本地会话 for owners), with the full command
   list folded below (unfolded for `/help`). A click is handled like the text command it stands for, with the same

@@ -188,6 +188,7 @@ def command_run(args: argparse.Namespace, env: Env) -> int:
     from feishu_bridge.bridge import Bridge
     from feishu_bridge.events import consume_events
     from feishu_bridge.runners import build_runners
+    from feishu_bridge.runners.scope import memory_scope
     from feishu_bridge.store import Store
 
     config.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -198,10 +199,13 @@ def command_run(args: argparse.Namespace, env: Env) -> int:
                 fcntl.flock(instance_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise CliError("另一个 bridge 实例正在使用这个数据库") from None
+            # Under the lock: it also stops the agent scopes an earlier instance of this service left behind.
+            scope, scope_note = memory_scope(config.agent_memory_max)
+            (LOGGER.warning if config.agent_memory_max and scope is None else LOGGER.info)(scope_note)
             broker = start_approvals(config)
             try:
                 messenger = lark.SubprocessLark(config.lark_cli, config.identity)
-                bridge = Bridge(config, store, build_runners(config), messenger, approvals=broker)
+                bridge = Bridge(config, store, build_runners(config, scope), messenger, approvals=broker)
                 config_path = Path(args.config).expanduser().resolve()
                 bridge.project_creator = project_creator(config, config_path, env)
                 bridge.watch_config(config_path)  # groups added by `feishu-bridge add` work without a restart
@@ -418,6 +422,12 @@ def command_check(args: argparse.Namespace, env: Env) -> int:
         checks.ok(f"私聊：开启，主人私聊机器人的任务在 {config.direct_path} 运行，其他人的私聊不处理")
     else:
         checks.warn(f"私聊：已配置 {config.direct_path}，但没有主人，所以没人能用")
+    if config.agent_memory_max is None:
+        checks.info('每次运行内存上限：未设置（配置 "agent_memory_max": "60%" 后，超出上限只影响那一次运行）')
+    elif env.which("systemd-run"):
+        checks.ok(f"每次运行内存上限：{config.agent_memory_max}（以 systemd 用户服务运行时生效）")
+    else:
+        checks.warn(f"每次运行内存上限：已配置 {config.agent_memory_max}，但找不到 systemd-run，不会生效")
 
     def lookup(chat_id: str) -> dict | lark.LarkError:
         try:

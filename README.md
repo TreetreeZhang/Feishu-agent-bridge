@@ -150,6 +150,7 @@ feishu-bridge install-service            # 安装并启动 systemd 用户服务
 | `agent_profiles` | 内置 `claude`、`codex`、`cursor` | 自定义 profile，见下 |
 | `idle_timeout_seconds` | `3600` | agent 多久没有任何输出就终止；`null` 关闭 |
 | `agent_timeout_seconds` | `null` | 单次运行总时长上限 |
+| `agent_memory_max` | `null`（不单独限制） | 每次运行的内存上限，如 `"60%"`（占本机内存）或 `"36G"`；每次运行在自己的 systemd scope 里，用满时系统只终止这次运行里最占内存的进程（通常是它跑的测试或构建），不会拖垮整台机器或整个服务。只在以 systemd 用户服务运行时生效 |
 | `max_concurrent_tasks` | `4` | 不同话题最多同时运行的任务数 |
 | `claude_cli` / `codex_cli` / `cursor_cli` / `lark_cli` | 命令名 | CLI 路径；systemd 下找不到时填绝对路径 |
 | `disable_agent_sandbox` | `"auto"` | 是否跳过 Codex/Cursor 的 bwrap 沙箱；`auto` 按本机探测结果决定 |
@@ -196,6 +197,7 @@ feishu-bridge install-service            # 安装并启动 systemd 用户服务
 | 其他成员用 Codex 被拒绝 | 本机 bwrap 沙箱不可用；修复宿主机沙箱，或让他们 `/use claude` |
 | 模型不可用或繁忙 | 桥接器已自动重试一次；仍失败就 `/model` 换模型后 `/retry` |
 | 任务卡住 | `/stop`；超过 `idle_timeout_seconds` 没有输出会自动终止 |
+| 运行“被信号 9 终止”或测试被 Killed | 设了 `agent_memory_max` 时多半是这次运行用满了内存上限；调大上限，或让 agent 少并行 |
 | `another bridge instance` | 同一个数据库只能运行一个服务实例，停掉重复的那个 |
 
 ## 运行与数据

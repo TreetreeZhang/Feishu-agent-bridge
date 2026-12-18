@@ -17,6 +17,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from feishu_bridge.runners.scope import MemoryScope
+
 LOGGER = logging.getLogger(__name__)
 ProgressCallback = Callable[[str], None]
 SessionCallback = Callable[[str], None]
@@ -294,8 +296,9 @@ def run_streaming(
     *,
     idle_timeout_seconds: float | None = None,
     run_cancel: threading.Event | None = None,
+    scope: MemoryScope | None = None,
 ) -> None:
-    """Run a JSONL-emitting agent CLI, feeding each stdout line to on_line.
+    """Run a JSONL-emitting agent CLI, feeding each stdout line to on_line (in its own memory-limited `scope`).
 
     Raises AgentTimeout when there is no stdout line for idle_timeout_seconds or the run exceeds
     timeout_seconds (None disables either limit), AgentCancelled when run_cancel (/stop) or
@@ -324,7 +327,7 @@ def run_streaming(
 
     with tempfile.TemporaryFile(mode="w+b") as stderr:
         process = subprocess.Popen(
-            command,
+            command if scope is None else scope.wrap(command),
             stdout=subprocess.PIPE,
             stderr=stderr,
             stdin=subprocess.DEVNULL,
@@ -385,6 +388,8 @@ def run_streaming(
                 tail = filter_stderr(stderr.read().decode("utf-8", errors="replace"))
                 if code < 0:
                     summary = f"{agent_name} 被信号 {-code} 终止"
+                    if scope is not None and code == -signal.SIGKILL:
+                        summary += f"（每次运行的内存上限是 {scope.limit}，可能用满后被系统终止）"
                 else:
                     summary = f"{agent_name} 异常退出（退出码 {code}）"
                 raise classify_error(f"{summary}：\n{tail}" if tail else summary)
