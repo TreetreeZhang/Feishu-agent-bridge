@@ -9,6 +9,11 @@
   it. Other people's private messages are ignored. Commands, card buttons, attachments and auto-resume work there as
   in topics (private chats the bridge has answered are remembered so their clicks and resumes find the folder).
   `feishu-bridge check` and the startup log show whether it is on. Needs `im:message.p2p_msg:readonly`.
+- `/cost [days]` (`/花费`, owners): what the agent runs of the last days (default 7) cost, in total, by project
+  (private chats as 私聊) and by agent and model, and the three dearest runs with the start of their request. Every
+  run, and every `/use` handover (its summary and the new session together), is now recorded in the `run_stats`
+  table with its outcome, cost, turns and timing; runs from before this version are not counted. Runs that failed or
+  were stopped, and agents that report no cost, are counted without a cost. The 常用功能 card has a 💰 花费 button.
 - 🧰 常用功能 card: a bare @bot, `/menu` (`/菜单`) or `/help` replies with buttons for the topic's common commands
   (📊 状态, ⏹ 停止, 🔁 重试, a 🔀 button per profile, and 📁 已接入项目 / 💻 本地会话 for owners), with the full command
   list folded below (unfolded for `/help`). A click is handled like the text command it stands for, with the same

@@ -91,7 +91,8 @@ class PayloadTests(unittest.TestCase):
     def test_menu_clicks_stand_for_their_commands(self):
         status = parse_card_action(click(action_value("menu", "om_root", "status")))
         self.assertEqual((status.name, status.ref, status.command, status.queued), ("menu", "status", "/status", False))
-        for ref, command in (("stop", "/stop"), ("projects", "/projects"), ("sessions", "/sessions")):
+        others = (("stop", "/stop"), ("projects", "/projects"), ("sessions", "/sessions"), ("cost", "/cost"))
+        for ref, command in others:
             action = parse_card_action(click(action_value("menu", "om_root", ref)))
             self.assertEqual((action.command, action.queued), (command, False))
         # 重试 and 🔀 may run an agent, so they wait in the topic's queue like messages.
@@ -179,11 +180,11 @@ class MenuCardTests(unittest.TestCase):
         values = [item["behaviors"][0]["value"] for item in buttons(card)]
         refs = [value["r"] for value in values]
         # Profile names that cannot ride in a button value get no 🔀 button.
-        self.assertEqual(refs, ["status", "stop", "retry", "use:claude", "use:codex", "projects", "sessions"])
+        self.assertEqual(refs, ["status", "stop", "retry", "use:claude", "use:codex", "projects", "sessions", "cost"])
         self.assertEqual(values, [action_value("menu", "om_root", ref) for ref in refs])
         self.assertEqual(
             [menu_command(ref) for ref in refs],
-            ["/status", "/stop", "/retry", "/use claude", "/use codex", "/projects", "/sessions"],
+            ["/status", "/stop", "/retry", "/use claude", "/use codex", "/projects", "/sessions", "/cost"],
         )
         # Feishu rejects a card whose element ids repeat or break the format.
         ids = [item["element_id"] for item in walk(card) if "element_id" in item]

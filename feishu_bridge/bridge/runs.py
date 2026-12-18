@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from feishu_bridge.bridge.core import BridgeCore, Incoming, RunningTask
 from feishu_bridge.bridge.prompts import RESUME_PROMPT, build_prompt
@@ -29,6 +30,17 @@ RETRY_HINT = "\n\n@我 `/retry` 重试"
 INTERRUPTED_WILL_RESUME = "服务重启，任务已中断，恢复后会自动继续。"
 DELIVERY_FAILED = "结果已生成，但发送到飞书失败：{error}。@我 `/retry` 重新执行"
 LOCAL_BUSY = "本地会话正在执行，请等待完成后 `/retry`；避免两端同时续聊"
+REQUEST_SUMMARY_CHARS = 80  # of the request, kept with a run's cost for /cost
+
+
+@dataclass(frozen=True)
+class RunInfo:
+    """What a run is counted under in /cost."""
+
+    profile: str
+    agent: str
+    model: str  # "" for the agent's default model
+    request: str  # what was asked (shortened when stored)
 
 
 class AgentRuns(BridgeCore):
@@ -157,6 +169,7 @@ class AgentRuns(BridgeCore):
                 incoming,
                 self._title(profile, model),
                 body,
+                info=RunInfo(profile.name, agent, model, original),
                 retry_hint=True,
                 on_delivered=on_delivered,
                 on_interrupted=on_interrupted,
@@ -191,6 +204,60 @@ class AgentRuns(BridgeCore):
                 progress.status("")
 
     def _run_with_progress(
+        self,
+        incoming: Incoming,
+        title: str,
+        body: Callable[[RunningTask], AgentResult],
+        *,
+        info: RunInfo | None = None,
+        **options,
+    ) -> tuple[str, str]:
+        """_report_run, then the run's outcome, cost and turns are recorded for /cost (when `info` names it)."""
+        started = time.time()
+        results: list[AgentResult] = []
+
+        def counted(task: RunningTask) -> AgentResult:
+            result = body(task)
+            results.append(result)
+            return result
+
+        outcome = "failed"
+        try:
+            outcome, error = self._report_run(incoming, title, counted, **options)
+            return outcome, error
+        finally:
+            if info is not None:
+                self._record_run(incoming, info, started, outcome, results[-1] if results else None)
+
+    def _record_run(
+        self, incoming: Incoming, info: RunInfo, started: float, outcome: str, result: AgentResult | None
+    ) -> None:
+        request = " ".join(info.request.split())
+        if len(request) > REQUEST_SUMMARY_CHARS:
+            request = request[: REQUEST_SUMMARY_CHARS - 1] + "…"
+        try:
+            self.store.record_run(
+                {
+                    "message_id": incoming.message_id,
+                    "session_key": incoming.key,
+                    "folder_path": str(incoming.binding.path),
+                    "direct": int(incoming.binding.direct),
+                    "sender_id": incoming.sender_id,
+                    "profile": info.profile,
+                    "agent": info.agent,
+                    "model": info.model,
+                    "request": request,
+                    "outcome": outcome,
+                    "cost_usd": result.cost_usd if result is not None else None,
+                    "turns": result.turns if result is not None else None,
+                    "started_at": started,
+                    "ended_at": time.time(),
+                }
+            )
+        except Exception:  # noqa: BLE001 - statistics must never break a run
+            LOGGER.warning("could not record the cost of %s", incoming.message_id, exc_info=True)
+
+    def _report_run(
         self,
         incoming: Incoming,
         title: str,

@@ -136,6 +136,24 @@ class Store:
                     updated_at REAL NOT NULL,
                     resumes INTEGER NOT NULL DEFAULT 0
                 );
+                CREATE TABLE IF NOT EXISTS run_stats (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    message_id TEXT NOT NULL,
+                    session_key TEXT NOT NULL,
+                    folder_path TEXT NOT NULL,
+                    direct INTEGER NOT NULL DEFAULT 0,
+                    sender_id TEXT NOT NULL,
+                    profile TEXT NOT NULL,
+                    agent TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    request TEXT NOT NULL,
+                    outcome TEXT NOT NULL,
+                    cost_usd REAL,
+                    turns INTEGER,
+                    started_at REAL NOT NULL,
+                    ended_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS run_stats_ended ON run_stats(ended_at);
                 CREATE TABLE IF NOT EXISTS direct_chats (
                     chat_id TEXT PRIMARY KEY,
                     sender_id TEXT NOT NULL,
@@ -195,6 +213,23 @@ class Store:
                 "UPDATE messages SET status = ?, updated_at = ?, error = ? WHERE message_id = ?",
                 (status, time.time(), error[:2000], message_id),
             )
+
+    def record_run(self, stats: dict) -> None:
+        """One finished agent run for /cost: who, where, which agent and model, outcome, cost and turns."""
+        columns = (
+            "message_id session_key folder_path direct sender_id profile agent model request outcome "
+            "cost_usd turns started_at ended_at"
+        ).split()
+        with self.lock, self.db:
+            self.db.execute(
+                f"INSERT INTO run_stats({', '.join(columns)}) VALUES ({', '.join('?' for _ in columns)})",
+                tuple(stats[name] for name in columns),
+            )
+
+    def runs_since(self, since: float) -> list[dict]:
+        with self.lock:
+            rows = self.db.execute("SELECT * FROM run_stats WHERE ended_at >= ? ORDER BY ended_at", (since,))
+            return [dict(row) for row in rows]
 
     def remember_direct_chat(self, chat_id: str, sender_id: str) -> None:
         """An owner's private chat with the bot, so clicks, resumes and syncs there (no chat type) find it."""

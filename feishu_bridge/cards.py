@@ -33,7 +33,14 @@ PAYLOAD_VERSION = 1
 ACTIONS = {"ok": "/ok", "no": "/no", "stop": "/stop", "retry": "/retry", "menu": "/menu"}
 QUEUED_ACTIONS = frozenset({"retry"})  # runs an agent: same per-topic FIFO as messages
 # Buttons of the 🧰 常用功能 card (action "menu"): reference -> the text command they stand for.
-MENU_ITEMS = {"status": "/status", "stop": "/stop", "retry": "/retry", "projects": "/projects", "sessions": "/sessions"}
+MENU_ITEMS = {
+    "status": "/status",
+    "stop": "/stop",
+    "retry": "/retry",
+    "projects": "/projects",
+    "sessions": "/sessions",
+    "cost": "/cost",
+}
 MENU_USE = "use:"  # reference prefix of the 🔀 buttons: "use:<profile>" stands for `/use <profile>`
 MENU_QUEUED = frozenset({"retry", "use"})  # may run an agent: same per-topic FIFO as messages
 MENU_MAX_PROFILES = 6
@@ -555,6 +562,7 @@ def menu_card(root_id: str, profiles: list[str], commands: str, *, expanded: boo
         button_row(
             item("📁 已接入项目", "projects"),
             item("💻 本地会话", "sessions"),
+            item("💰 花费", "cost"),
             element_id="fb_menu_local",
             flex_mode="flow",
         )

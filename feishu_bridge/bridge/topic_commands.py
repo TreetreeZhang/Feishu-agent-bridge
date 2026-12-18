@@ -7,6 +7,7 @@ from pathlib import Path
 
 from feishu_bridge.bridge.core import BridgeCore, Incoming, RunningTask
 from feishu_bridge.bridge.prompts import HANDOFF_PROMPT, takeover_prompt
+from feishu_bridge.bridge.runs import RunInfo
 from feishu_bridge.config import AgentProfile
 from feishu_bridge.lark import code_span, escape_markdown
 from feishu_bridge.runners.base import AgentResult, RunRequest
@@ -102,9 +103,14 @@ class TopicCommands(BridgeCore):
             progress.status("")
             self.store.record_migration(session, summary)
             self.store.save_session(self._new_session(incoming, result.thread_id, target))
-            return result
+            # The handover costs both runs; the result card and /cost show the sum.
+            costs = [item.cost_usd for item in (handoff, result) if item.cost_usd is not None]
+            turns = [item.turns for item in (handoff, result) if item.turns is not None]
+            return replace(result, cost_usd=sum(costs) if costs else None, turns=sum(turns) if turns else None)
 
-        return self._run_with_progress(incoming, self._title(target, target.model), body, retry_hint=False)
+        info = RunInfo(target.name, target.agent, target.model, f"/use {target.name}（交接）")
+        title = self._title(target, target.model)
+        return self._run_with_progress(incoming, title, body, info=info, retry_hint=False)
 
     def _sync_command(self, incoming: Incoming, session: Session | None, argument: str) -> str:
         if not incoming.owner:

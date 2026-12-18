@@ -1,6 +1,6 @@
 """Fast-path commands, answered on the control executor outside the topic queue and lock.
 
-/help /menu /status /stop /ok /no for everyone; /new /projects /sessions /follow for owners.
+/help /menu /status /stop /ok /no for everyone; /new /projects /sessions /follow /cost for owners.
 """
 
 from __future__ import annotations
@@ -37,6 +37,7 @@ NEW_PROJECT_COMMANDS = {"/new"}
 PROJECT_LIST_COMMANDS = {"/projects"}
 SESSIONS_COMMANDS = {"/sessions"}
 FOLLOW_COMMANDS = {"/follow"}
+COST_COMMANDS = {"/cost", "/花费"}
 # Handled immediately on the control executor, never behind the topic queue or lock.
 CONTROL_COMMANDS = (
     HELP_COMMANDS
@@ -49,6 +50,7 @@ CONTROL_COMMANDS = (
     | PROJECT_LIST_COMMANDS
     | SESSIONS_COMMANDS
     | FOLLOW_COMMANDS
+    | COST_COMMANDS
 )
 
 ACCESS_LABELS = {"readonly": "只读", "write": "可写", "ask": "可写（敏感操作需 `/ok` 批准）"}
@@ -56,6 +58,9 @@ FOLLOW_INTRO = (
     "📎 本地会话「{title}」\n\n本地每轮完成后同步到这里；在本话题 @我 可接着同一个 session 继续。两端请轮流使用。"
 )
 SESSION_LIST_LIMIT = 10
+COST_DEFAULT_DAYS = 7
+COST_MAX_DAYS = 365
+COST_TOP_RUNS = 3
 
 # Replies are Feishu Markdown: a single newline is only a soft break, so multi-line replies use list
 # items or blank lines, and command syntax sits in code spans (<...>, | and _ are markup otherwise).
@@ -78,6 +83,7 @@ HELP_TEXT = "\n\n".join(
                 "- `/sync on|off|status` 本地会话同步（实验）",
                 "- `/new <路径或项目名> [群名]` 接入新项目：自动建群并拉你进群（主人）",
                 "- `/projects` 列出已接入的项目（主人）",
+                "- `/cost [天数]` 最近几天的花费：按项目、按模型、最贵的几次（主人，默认 7 天）",
             ]
         ),
         "其他消息直接交给 agent 处理。",
@@ -135,6 +141,8 @@ class ControlCommands(BridgeCore):
             return self._sessions(incoming)
         if name in FOLLOW_COMMANDS:
             return self._follow(incoming, argument)
+        if name in COST_COMMANDS:
+            return self._cost(incoming, argument)
         return self._decide(incoming, name in APPROVE_COMMANDS, argument)
 
     def _menu(self, incoming: Incoming, *, expanded: bool) -> str | None:
@@ -304,6 +312,51 @@ class ControlCommands(BridgeCore):
             lines.append(f"- {code_span(self._show_path(binding.path))}{here}")
         return f"**已接入 {len(lines)} 个项目**（`/new <路径或项目名>` 接入新项目）\n\n" + "\n".join(lines)
 
+    # ------------------------------------------------------- spending
+
+    def _cost(self, incoming: Incoming, argument: str) -> str:
+        """/cost [days]: what the agent runs of the last days cost, by project and by model, and the dearest runs."""
+        if not incoming.owner:
+            raise PermissionError("只有主人可以查看花费")
+        value = argument.strip() or str(COST_DEFAULT_DAYS)
+        if not value.isdigit() or not 1 <= int(value) <= COST_MAX_DAYS:
+            raise ValueError(f"用法：`/cost [天数]`，天数 1–{COST_MAX_DAYS}，默认 {COST_DEFAULT_DAYS}")
+        days = int(value)
+        since = time.time() - days * 86400
+        runs = self.store.runs_since(since)
+        period = f"最近 {days} 天（{time.strftime('%m-%d', time.localtime(since))} 起）"
+        if not runs:
+            return f"**花费** · {period}\n\n没有运行记录（从本版本起开始记录）。"
+        priced = [run for run in runs if run["cost_usd"] is not None]
+        total = sum(run["cost_usd"] for run in priced)
+        summary = f"合计 **{_usd(total)}**，运行 {len(runs)} 次"
+        if len(priced) < len(runs):
+            summary += f"（{len(runs) - len(priced)} 次没有花费数据：失败、中止或 agent 不报告花费）"
+        blocks = [f"**花费** · {period}", summary]
+
+        def project(run: dict) -> str:
+            return "私聊" if run["direct"] else Path(run["folder_path"]).name
+
+        def model(run: dict) -> str:
+            return f"{run['agent']} · {run['model'] or '默认模型'}"
+
+        for title, label in (("按项目", project), ("按模型", model)):
+            groups: dict[str, list[dict]] = {}
+            for run in runs:
+                groups.setdefault(label(run), []).append(run)
+            ranked = sorted(groups.items(), key=lambda item: (-_spent(item[1]), item[0]))
+            lines = [f"- {escape_markdown(name)}：{_usd(_spent(items))} · {len(items)} 次" for name, items in ranked]
+            blocks.append(f"**{title}**\n\n" + "\n".join(lines))
+        dearest = sorted(priced, key=lambda run: -run["cost_usd"])[:COST_TOP_RUNS]
+        if dearest:
+            lines = []
+            for run in dearest:
+                when = time.strftime("%m-%d", time.localtime(run["ended_at"]))
+                request = escape_markdown(run["request"]) or "（无内容）"
+                lines.append(f"- {when} {escape_markdown(project(run))} {_usd(run['cost_usd'])}：{request}")
+            blocks.append(f"**最贵的 {len(dearest)} 次**\n\n" + "\n".join(lines))
+        return "\n\n".join(blocks)
+
     # ------------------------------------------------------- local Claude sessions
 
     def _sessions(self, incoming: Incoming) -> str:
@@ -382,3 +435,11 @@ class ControlCommands(BridgeCore):
             self.store.bind_sync_session(session, path, offset, state)
         LOGGER.info("following local Claude session %s in topic %s", thread_id, session.key)
         return f"✅ 已在新话题跟踪「{escape_markdown(title)}」"
+
+
+def _spent(runs: list[dict]) -> float:
+    return sum(run["cost_usd"] for run in runs if run["cost_usd"] is not None)
+
+
+def _usd(amount: float) -> str:
+    return f"${amount:.2f}" if amount >= 0.01 or amount == 0 else f"${amount:.3f}"
