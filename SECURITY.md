@@ -18,6 +18,11 @@ share agent context; do not mix mutually untrusted users in one topic.
 - Owners (`owners`, legacy `write_senders`) get write execution and profile/model
   administration. When `owners` is omitted, the bridge uses the user logged in to
   `lark-cli` on the host; if that cannot be detected, nobody gets write access.
+- `folders[].writers` lists non-owners whose runs in that folder's chat get write
+  execution like an owner's (with approvals on, an owner answers their prompts).
+  It applies only in that chat and grants no owner commands (profile/model
+  switching, `/new`, `/sessions`, `/follow`, `/ok`). Writers are always admitted,
+  also when `allowed_senders` is set.
 - Everyone else admitted by the chat allowlist gets read-only execution.
 - `/stop` is allowed for owners and for the sender of the running task. `/ok` and
   `/no` are owner-only. Retrying a pending request requires its original sender and

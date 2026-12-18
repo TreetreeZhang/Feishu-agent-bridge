@@ -4,6 +4,10 @@
 
 ### Added
 
+- `folders[].writers`: open_ids of non-owners whose runs in that folder's chat may write, as an owner's do. Only in
+  that chat, and without owner commands (switching agent or model, `/new`, `/sessions`, `/follow`, approving).
+  Writers are admitted even when `allowed_senders` lists others; the list reloads without a restart like the rest of
+  `folders`.
 - Private chats: with `"direct_messages": {"path": "<folder>"}`, owners can message the bot directly, without an @.
   Each new message starts a session in that folder, answered in the message's thread; replies in the thread continue
   it. Other people's private messages are ignored. Commands, card buttons, attachments and auto-resume work there as

@@ -58,7 +58,7 @@ KNOWN_KEYS = frozenset(
         "direct_messages",
     }
 )
-FOLDER_KEYS = frozenset({"path", "chat_id", "allowed_senders", "approvals"})
+FOLDER_KEYS = frozenset({"path", "chat_id", "allowed_senders", "approvals", "writers"})
 DIRECT_KEYS = frozenset({"path"})
 
 
@@ -69,6 +69,8 @@ class FolderBinding:
     allowed_senders: frozenset[str]
     approvals: bool | None = None  # None: use BridgeConfig.approvals
     direct: bool = False  # an owner's private chat with the bot, in the direct_messages folder (not in folders[])
+    # Non-owners whose runs in this chat may write, like an owner's; owner-only commands stay owner-only.
+    writers: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -210,12 +212,15 @@ def _parse_bindings(raw: dict) -> tuple[FolderBinding, ...]:
         chat_id = str(item.get("chat_id") or "").strip()
         if not chat_id:
             raise ValueError(f"{where} 缺少 chat_id（{folder_path}）；可用 feishu-bridge add 自动建群")
+        allowed = _id_list(item.get("allowed_senders"), f"{where}.allowed_senders")
+        writers = _id_list(item.get("writers"), f"{where}.writers")
         bindings.append(
             FolderBinding(
                 path=folder_path,
                 chat_id=chat_id,
-                allowed_senders=_id_list(item.get("allowed_senders"), f"{where}.allowed_senders"),
+                allowed_senders=allowed | writers if allowed else allowed,  # writers are always admitted
                 approvals=_optional_bool(item.get("approvals"), f"{where}.approvals"),
+                writers=writers,
             )
         )
     seen: set[str] = set()

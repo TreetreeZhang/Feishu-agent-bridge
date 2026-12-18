@@ -90,6 +90,25 @@ class MinimalConfigTests(ConfigCase):
         self.assertFalse(config.bindings[0].approvals)
         self.assertEqual(config.bindings[0].allowed_senders, frozenset({"ou_x"}))
 
+    def test_folder_writers_are_admitted(self) -> None:
+        other = self.folder / "other"
+        other.mkdir()
+        config = self.load(
+            {
+                "folders": [
+                    {"path": str(self.folder), "chat_id": "oc_a", "allowed_senders": ["ou_x"], "writers": ["ou_w"]},
+                    {"path": str(other), "chat_id": "oc_b", "writers": ["ou_w"]},
+                ],
+            }
+        )
+        restricted, open_chat = config.bindings
+        self.assertEqual(restricted.writers, frozenset({"ou_w"}))
+        self.assertEqual(restricted.allowed_senders, frozenset({"ou_x", "ou_w"}))  # a writer must get in
+        self.assertEqual(open_chat.allowed_senders, frozenset())  # an open chat stays open
+        self.assertEqual(unknown_keys(json.loads(self.path.read_text())), [])
+        with self.assertRaisesRegex(ValueError, "writers"):
+            self.load({"folders": [{"path": str(self.folder), "chat_id": "oc_a", "writers": "ou_w"}]})
+
 
 class ProfileTests(ConfigCase):
     def test_load_config_parses_agent_profiles(self) -> None:

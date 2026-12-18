@@ -68,12 +68,22 @@ class Profiles(BridgeCore):
     def _approvals_on(self, binding: FolderBinding) -> bool:
         return self.config.approvals if binding.approvals is None else binding.approvals
 
+    @staticmethod
+    def _may_write(incoming: Incoming) -> bool:
+        """Owners anywhere; a folder's `writers` only in that folder's chat."""
+        return incoming.owner or incoming.sender_id in incoming.binding.writers
+
     def _approvals_unavailable(self, incoming: Incoming, agent: str) -> bool:
-        """Approvals are required for this owner's Claude run but the broker did not start."""
-        return incoming.owner and agent == "claude" and self._approvals_on(incoming.binding) and self.approvals is None
+        """Approvals are required for this writer's Claude run but the broker did not start."""
+        return (
+            self._may_write(incoming)
+            and agent == "claude"
+            and self._approvals_on(incoming.binding)
+            and self.approvals is None
+        )
 
     def access_for(self, incoming: Incoming, agent: str) -> str:
-        if not incoming.owner:
+        if not self._may_write(incoming):
             return "readonly"
         if agent == "claude" and self._approvals_on(incoming.binding):
             # Fail closed: without a broker nobody could approve, so never fall back to unattended write.

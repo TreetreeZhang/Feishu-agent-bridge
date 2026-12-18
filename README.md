@@ -100,6 +100,7 @@ feishu-bridge install-service            # 安装并启动 systemd 用户服务
 | 谁 | 能做什么 |
 | --- | --- |
 | 主人（`owners`，默认是 `lark-cli` 登录的用户） | 改代码、跑命令、切换 agent 和模型 |
+| 某个群的可写成员（`folders[].writers`） | 只在这个群里和主人一样改代码、跑命令；切换 agent、模型等主人专用指令仍不能用 |
 | 群里其他成员 | 只读：读代码、回答问题，不能修改文件 |
 | 私聊机器人的人 | 只有主人会被处理（开启 `direct_messages` 时），其他人的私聊直接忽略 |
 
@@ -145,6 +146,7 @@ feishu-bridge install-service            # 安装并启动 systemd 用户服务
 | --- | --- | --- |
 | `owners` | `lark-cli` 登录用户 | 主人 open_id 列表（旧名 `write_senders` 仍可用） |
 | `folders[].allowed_senders` | 空（群里所有人） | 只允许这些 open_id 使用该群的机器人 |
+| `folders[].writers` | 空 | 在这个群里可以改代码、跑命令的非主人 open_id（自动算进 `allowed_senders`）；开了审批时由主人批准 |
 | `folders[].approvals` / `approvals` | `false` | 主人的 Claude 任务执行操作前先审批 |
 | `default_profile` | 已安装的第一个：claude → codex → cursor | 新话题使用的 agent/profile |
 | `agent_profiles` | 内置 `claude`、`codex`、`cursor` | 自定义 profile，见下 |
@@ -158,7 +160,7 @@ feishu-bridge install-service            # 安装并启动 systemd 用户服务
 | `direct_messages` | 关闭 | `{"path": "<目录>"}`：主人可以私聊机器人派任务，在这个目录里运行，见[私聊机器人](#私聊机器人) |
 
 服务运行时改了配置文件里的 `folders`（`feishu-bridge add` 新加的群、手动增删目录、`allowed_senders`、
-`approvals`），几秒内自动生效，不用重启；文件写错时保留原来的绑定，日志里有警告。其他配置项改了要重启服务；
+`writers`、`approvals`），几秒内自动生效，不用重启；文件写错时保留原来的绑定，日志里有警告。其他配置项改了要重启服务；
 原来所有目录都没开审批、现在第一次打开时，也要重启一次才会启动审批服务。
 
 自定义 profile 用来固定某个 agent 和模型组合，名字与内置 profile 相同时覆盖内置：
