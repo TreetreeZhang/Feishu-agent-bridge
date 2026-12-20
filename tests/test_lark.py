@@ -709,6 +709,10 @@ class CardProgressReplyTests(unittest.TestCase):
         [answer] = card["body"]["elements"]
         self.assertEqual(answer["content"], "<at id=ou_me></at> All good.")
         self.assertFalse(self.lark.replies)
+        # Only the answer can be forwarded: the status card was sent while running, which Feishu does not let a
+        # PATCH change.
+        _, sent_status, _ = self.lark.cards[0]
+        self.assertEqual([sent_status["config"]["enable_forward"], card["config"]["enable_forward"]], [False, True])
 
     def test_failed_result_is_a_card_with_retry(self):
         retry = action_value("retry", "om_root")

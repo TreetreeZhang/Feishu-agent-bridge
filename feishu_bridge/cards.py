@@ -318,12 +318,24 @@ def button_row(*buttons: dict[str, Any], element_id: str = ACTIONS_ELEMENT_ID, f
     }
 
 
-def card(title: str, template: str, elements: list[dict[str, Any]], *, subtitle: str = "", summary: str = "") -> dict:
-    """A shared (update_multi) Card 2.0 message that cannot be forwarded (forwarded copies would keep buttons).
+def card(
+    title: str,
+    template: str,
+    elements: list[dict[str, Any]],
+    *,
+    subtitle: str = "",
+    summary: str = "",
+    forward: bool = True,
+) -> dict:
+    """A shared (update_multi) Card 2.0 message, which can be forwarded unless `forward` is False.
 
+    A forwarded copy shows the card as it was when forwarded; its buttons do not call back
+    (`enable_forward_interaction` is left at its default, false). Recipients of a card that may not be forwarded
+    see 不支持查看. Feishu fixes this when the message is sent: a later PATCH cannot turn forwarding on (tried
+    2026-12), so a card sent while it is still changing (a run's status, a pending approval) stays unforwardable.
     An empty `title` leaves out the header (`template` and `subtitle` then go unused).
     """
-    config: dict[str, Any] = {"update_multi": True, "enable_forward": False, "width_mode": "default"}
+    config: dict[str, Any] = {"update_multi": True, "enable_forward": forward, "width_mode": "default"}
     if summary:
         config["summary"] = {"content": " ".join(summary.split())[:100]}
     value: dict[str, Any] = {"schema": "2.0", "config": config}
@@ -360,6 +372,7 @@ def approval_card(summary: str, *, root_id: str, request_id: str, requester: str
             _note(f"{expiry}也可回复 @我 /ok 或 /no 加原因"),
         ],
         summary=f"🔐 需要批准：{summary}",
+        forward=False,  # only the topic can answer it; the decided card (approval_result_card) can be forwarded
     )
 
 
@@ -407,7 +420,10 @@ def status_card(
     if stop_value is not None and not outcome:
         elements.append(button_row(button("⏹ 停止", stop_value, "danger")))
         elements.append(_note("也可 @我 /stop"))  # still usable if clicks never arrive
-    return card(title, STATUS_TEMPLATES.get(outcome, "blue"), elements, subtitle=subtitle, summary=title)
+    # Sent while running (a copy would say 运行中 forever), and later PATCHes cannot make it forwardable; the
+    # answer that follows is a new card, which can be forwarded.
+    template = STATUS_TEMPLATES.get(outcome, "blue")
+    return card(title, template, elements, subtitle=subtitle, summary=title, forward=False)
 
 
 RESULT_TITLES = {"failed": ("❌ 处理失败", "red"), "stopped": ("⏹ 已停止", "grey"), "done": ("✅ 完成", "green")}

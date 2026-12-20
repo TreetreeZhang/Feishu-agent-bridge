@@ -236,7 +236,8 @@ class BuilderTests(unittest.TestCase):
     def assert_card(self, card):
         self.assertEqual(card["schema"], "2.0")
         self.assertIs(card["config"]["update_multi"], True)  # required for PATCH updates
-        self.assertIs(card["config"]["enable_forward"], False)
+        self.assertIsInstance(card["config"]["enable_forward"], bool)
+        self.assertNotIn("enable_forward_interaction", card["config"])  # forwarded copies' buttons stay dead
         self.assertLess(len(card_json(card).encode()), 30 * 1024)
         for item in walk(card):
             if "element_id" in item:
@@ -271,6 +272,25 @@ class BuilderTests(unittest.TestCase):
         self.assertNotIn("<at", markdown(card))  # a decision does not notify anyone again
         for outcome in ("allowed", "expired"):
             self.assert_card(approval_result_card("x", outcome))
+
+    def test_cards_sent_while_still_changing_cannot_be_forwarded(self):
+        """Recipients of an unforwardable card see 不支持查看; Feishu decides on sending, a PATCH cannot change it."""
+        stop = action_value("stop", "om_root", "om_src")
+        unforwardable = {
+            "running": status_card("⏳ 运行中", "1m", "- `Bash: ls`", stop_value=stop),
+            "finished status": status_card("✅ 完成", "2m", "", outcome="done", stop_value=stop),  # a PATCH of it
+            "approval": approval_card("Bash: rm", root_id="om_root", request_id="a1"),
+        }
+        forwardable = {
+            "answer": answer_card("done", "答案", mention_id="ou_owner"),
+            "headless answer": answer_card("done", "答案", header=False),  # below the status card
+            "result": result_card("failed", "boom", retry_value=action_value("retry", "om_root")),
+            "decided": approval_result_card("Bash: rm", "allowed"),
+            "menu": menu_card("om_root", ["claude"], "- `/help`"),
+        }
+        for name, built in {**unforwardable, **forwardable}.items():
+            with self.subTest(card=name):
+                self.assertIs(built["config"]["enable_forward"], name in forwardable)
 
     def test_status_card_stop_button_only_while_running(self):
         stop = action_value("stop", "om_root", "om_src")

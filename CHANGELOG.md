@@ -33,6 +33,10 @@
 
 ### Changed
 
+- Answer, result, decided-approval and 常用功能 cards can be forwarded. Forwarding was off for every card, so recipients
+  only saw 不支持查看. A forwarded copy shows the card as it was, with buttons that do not call back. A run's status
+  card and a pending approval stay unforwardable: Feishu fixes forwarding when a message is sent, and a later update
+  cannot turn it on.
 - `/follow` starts the new topic with the local session's latest turns (up to 10, each your prompt and Claude's final
   reply), so the conversation so far is there; the intro says how many. Before, only turns after `/follow` were
   mirrored. `/sync on` still resumes from the current position.
