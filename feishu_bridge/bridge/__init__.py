@@ -64,6 +64,7 @@ class Bridge(Routing, ControlCommands, TopicCommands, AgentRuns, Resumption, App
         if not self.store.claim_message(claim_id):
             LOGGER.info("ignoring duplicate message: %s", claim_id)
             return
+        self._seen(incoming)
         working_reaction = ""
         heartbeat_stop = threading.Event()
 

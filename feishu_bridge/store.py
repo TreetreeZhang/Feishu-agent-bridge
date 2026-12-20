@@ -161,6 +161,25 @@ class Store:
                     updated_at REAL NOT NULL,
                     PRIMARY KEY (agent, thread_id)
                 );
+                CREATE TABLE IF NOT EXISTS topic_flags (
+                    session_key TEXT PRIMARY KEY,
+                    message_id TEXT NOT NULL,
+                    chat_id TEXT NOT NULL,
+                    direct INTEGER NOT NULL DEFAULT 0,
+                    flagged_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS topic_titles (
+                    session_key TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    link TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE IF NOT EXISTS dashboard_rows (
+                    table_id TEXT NOT NULL,
+                    row_key TEXT NOT NULL,
+                    record_id TEXT NOT NULL,
+                    digest TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (table_id, row_key)
+                );
                 CREATE TABLE IF NOT EXISTS direct_chats (
                     chat_id TEXT PRIMARY KEY,
                     sender_id TEXT NOT NULL,
@@ -310,6 +329,85 @@ class Store:
         with self.lock:
             rows = self.db.execute("SELECT * FROM run_stats WHERE ended_at >= ? ORDER BY ended_at", (since,))
             return [dict(row) for row in rows]
+
+    # ------------------------------------------------------------ 标记 (flag_topics)
+
+    def flag_topic(self, key: str, message_id: str, chat_id: str, direct: bool) -> float:
+        """The topic is flagged in the lark-cli user's 标记 list, on `message_id` (in a private chat when `direct`).
+
+        Returns when, which identifies this flag for drop_topic_flag.
+        """
+        now = time.time()
+        with self.lock, self.db:
+            self.db.execute(
+                """
+                INSERT INTO topic_flags(session_key, message_id, chat_id, direct, flagged_at) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(session_key) DO UPDATE SET message_id=excluded.message_id, chat_id=excluded.chat_id,
+                    direct=excluded.direct, flagged_at=excluded.flagged_at
+                """,
+                (key, message_id, chat_id, int(direct), now),
+            )
+        return now
+
+    def drop_topic_flag(self, key: str, flagged_at: float) -> None:
+        """Forget the topic's flag if it is still the one flagged at `flagged_at` (not a newer one)."""
+        with self.lock, self.db:
+            self.db.execute("DELETE FROM topic_flags WHERE session_key = ? AND flagged_at = ?", (key, flagged_at))
+
+    def take_topic_flag(self, key: str) -> tuple[str, str, bool] | None:
+        """Forget the topic's flag; returns its (message_id, chat_id, direct), or None when it has none."""
+        with self.lock, self.db:
+            row = self.db.execute(
+                "SELECT message_id, chat_id, direct FROM topic_flags WHERE session_key = ?", (key,)
+            ).fetchone()
+            if row is not None:
+                self.db.execute("DELETE FROM topic_flags WHERE session_key = ?", (key,))
+        return (row["message_id"], row["chat_id"], bool(row["direct"])) if row is not None else None
+
+    # ------------------------------------------------------------ dashboard (a Base mirror of topics and runs)
+
+    def list_sessions(self) -> list[dict]:
+        with self.lock:
+            return [dict(row) for row in self.db.execute("SELECT * FROM sessions ORDER BY created_at")]
+
+    def topic_titles(self) -> dict[str, tuple[str, str]]:
+        """Topic key -> (title, link): the root message's text and app link, looked up once."""
+        with self.lock:
+            rows = self.db.execute("SELECT session_key, title, link FROM topic_titles").fetchall()
+        return {row["session_key"]: (row["title"], row["link"]) for row in rows}
+
+    def save_topic_titles(self, titles: dict[str, tuple[str, str]]) -> None:
+        with self.lock, self.db:
+            self.db.executemany(
+                """
+                INSERT INTO topic_titles(session_key, title, link) VALUES (?, ?, ?)
+                ON CONFLICT(session_key) DO UPDATE SET title=excluded.title, link=excluded.link
+                """,
+                [(key, title, link) for key, (title, link) in titles.items()],
+            )
+
+    def dashboard_rows(self, table_id: str) -> dict[str, tuple[str, str]]:
+        """Row key -> (record_id, digest of the fields last written) for one Base table."""
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT row_key, record_id, digest FROM dashboard_rows WHERE table_id = ?", (table_id,)
+            ).fetchall()
+        return {row["row_key"]: (row["record_id"], row["digest"]) for row in rows}
+
+    def save_dashboard_rows(self, table_id: str, rows: list[tuple[str, str, str]]) -> None:
+        """Remember (row key, record_id, digest) for rows just written to the table."""
+        with self.lock, self.db:
+            self.db.executemany(
+                """
+                INSERT INTO dashboard_rows(table_id, row_key, record_id, digest) VALUES (?, ?, ?, ?)
+                ON CONFLICT(table_id, row_key) DO UPDATE SET record_id=excluded.record_id, digest=excluded.digest
+                """,
+                [(table_id, *row) for row in rows],
+            )
+
+    def drop_dashboard_row(self, table_id: str, row_key: str) -> None:
+        with self.lock, self.db:
+            self.db.execute("DELETE FROM dashboard_rows WHERE table_id = ? AND row_key = ?", (table_id, row_key))
 
     def remember_direct_chat(self, chat_id: str, sender_id: str) -> None:
         """An owner's private chat with the bot, so clicks, resumes and syncs there (no chat type) find it."""

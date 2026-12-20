@@ -74,6 +74,9 @@ def build_parser() -> argparse.ArgumentParser:
     add.add_argument("path", help="项目目录")
     add.add_argument("--chat-id", default="", help="绑定已有的群（oc_ 开头），不再新建")
     add.add_argument("--name", default="", help="新群的名字（默认“Agent · 目录名”）")
+    dashboard = subparsers.add_parser("dashboard", help="在飞书多维表格里汇总所有话题和运行，bridge 运行时自动更新")
+    dashboard.add_argument("--name", default="Agent 看板", help="新多维表格的名字（默认“Agent 看板”）")
+    dashboard.add_argument("--new", action="store_true", help="已有看板时另建一个，替换配置里的")
     service = subparsers.add_parser("install-service", help="安装并启动 systemd 用户服务")
     service.add_argument("--no-start", action="store_true", help="只写服务文件，不启动")
     service.add_argument("--dry-run", action="store_true", help="只打印服务文件，不写入")
@@ -186,6 +189,7 @@ def command_run(args: argparse.Namespace, env: Env) -> int:
         raise CliError(lark_missing_message(config.lark_cli))
     config = finalize_config(config, env)
     from feishu_bridge.bridge import Bridge
+    from feishu_bridge.dashboard import DashboardSync
     from feishu_bridge.events import consume_events
     from feishu_bridge.runners import build_runners
     from feishu_bridge.runners.scope import memory_scope
@@ -209,19 +213,33 @@ def command_run(args: argparse.Namespace, env: Env) -> int:
                 config_path = Path(args.config).expanduser().resolve()
                 bridge.project_creator = project_creator(config, config_path, env)
                 bridge.watch_config(config_path)  # groups added by `feishu-bridge add` work without a restart
+                bridge.flags = topic_flags(config, store, env)
+                if config.dashboard is not None:
+                    bridge.dashboard = DashboardSync(
+                        config.dashboard,
+                        config.lark_cli,
+                        store,
+                        running=bridge.dashboard_running,
+                        resume_command=bridge._resume_command,
+                    )
                 LOGGER.info(
-                    "bridge 启动：%d 个文件夹，默认 profile %s，主人 %d 人，沙箱%s，私聊%s",
+                    "bridge 启动：%d 个文件夹，默认 profile %s，主人 %d 人，沙箱%s，私聊%s，标记%s，看板%s",
                     len(config.bindings),
                     config.default_profile,
                     len(config.write_senders),
                     "关闭" if config.disable_agent_sandbox else "开启",
                     f"开启（{config.direct_path}）" if config.direct_path else "关闭",
+                    "开启" if bridge.flags is not None else "关闭",
+                    f"开启（{config.dashboard.url or config.dashboard.base_token}）" if config.dashboard else "关闭",
                 )
-                bridge.mirror.start()
+                workers = [worker for worker in (bridge.mirror, bridge.flags, bridge.dashboard) if worker is not None]
+                for worker in workers:
+                    worker.start()
                 try:
                     consume_events(config, bridge)
                 finally:
-                    bridge.mirror.stop()
+                    for worker in reversed(workers):
+                        worker.stop()
             finally:
                 if broker is not None:
                     try:
@@ -231,6 +249,30 @@ def command_run(args: argparse.Namespace, env: Env) -> int:
     finally:
         store.close()
     return 0
+
+
+def topic_flags(config: BridgeConfig, store: Any, env: Env) -> Any:
+    """The 标记 worker for the lark-cli user when `flag_topics` is on; None when off or the user is unknown."""
+    if not config.flag_topics:
+        return None
+    from feishu_bridge.flags import TopicFlags
+
+    try:
+        user = env.detect_user(config.lark_cli)
+    except lark.LarkError as exc:
+        LOGGER.warning("标记：查不到 lark-cli 登录用户，不打标记（%s）", exc)
+        return None
+    return TopicFlags(config.lark_cli, user, store, run=env.run)
+
+
+def flag_scope_problem(env: Env, cli: str) -> str:
+    """Why the lark-cli user cannot flag topics ("" when they can): a dry run reports a missing scope."""
+    args = ["im", "+flag-create", "--message-id", "om_probe", "--flag-type", "feed", "--item-type", "thread"]
+    try:
+        lark._call(cli, [*args, "--as", "user", "--dry-run", "--format", "json"], run=env.run)
+    except lark.LarkError as exc:
+        return str(exc)
+    return ""
 
 
 def command_init_db(args: argparse.Namespace, env: Env) -> int:
@@ -478,6 +520,23 @@ def command_check(args: argparse.Namespace, env: Env) -> int:
             checks.info(f"审批：开启。主人的 Claude 任务遇到需要权限的操作会先在话题里请求 /ok（最多等 {wait}）")
     if config.agent_timeout_seconds:
         checks.info(f"任务时限：{config.agent_timeout_seconds}s")
+    if not config.flag_topics:
+        checks.info('标记：关闭（配置 "flag_topics": true 后，你发起的任务结束时，话题进入飞书的「标记」列表）')
+    elif lark_path and (problem := flag_scope_problem(env, config.lark_cli)):
+        checks.fail(f'标记：lark-cli 用户不能打标记（{problem}）→ lark-cli auth login --scope "im:feed.flag:write"')
+    else:
+        checks.ok("标记：开启。你发起的任务结束时，话题进入飞书的「标记」列表；你在话题里再发消息就移出")
+    if config.dashboard is None:
+        checks.info("看板：未建（feishu-bridge dashboard 在飞书多维表格里汇总所有话题和运行）")
+    elif lark_path:
+        target = config.dashboard
+        try:
+            probe = ["base", "+base-get", "--base-token", target.base_token, "--as", "user", "--format", "json"]
+            lark._call(config.lark_cli, probe, run=env.run)
+        except lark.LarkError as exc:
+            checks.fail(f"看板：lark-cli 用户打不开配置的多维表格（{exc}）→ feishu-bridge dashboard --new")
+        else:
+            checks.ok(f"看板：{target.url or target.base_token}（bridge 运行时自动更新）")
 
     _check_service(checks, env, config_path, [config.lark_cli, *agent_paths])
     checks.info(f"数据库：{config.db_path}")
@@ -485,6 +544,64 @@ def command_check(args: argparse.Namespace, env: Env) -> int:
         env.out(f"\n{checks.failures} 项需要处理。")
         return 1
     env.out(f"\n可以运行了（{checks.warnings} 条提醒）。" if checks.warnings else "\n一切就绪。")
+    return 0
+
+
+# ---------------------------------------------------------------- dashboard
+
+
+def command_dashboard(args: argparse.Namespace, env: Env) -> int:
+    from feishu_bridge.dashboard import DashboardSync, create_dashboard
+    from feishu_bridge.runners import build_runners
+    from feishu_bridge.store import Store
+
+    config = _load(args.config, env)
+    if not env.which(config.lark_cli):
+        raise CliError(lark_missing_message(config.lark_cli))
+    config_path = Path(args.config).expanduser().resolve()
+    target, created = config.dashboard, False
+    if target is None or args.new:
+        try:
+            target = create_dashboard(config.lark_cli, args.name, run=env.run, out=env.out)
+        except lark.LarkError as exc:
+            raise CliError(f"创建多维表格失败：{exc}\n检查 lark-cli 的用户身份：lark-cli auth status") from None
+        raw = read_raw_config(config_path)
+        raw["dashboard"] = {
+            "base_token": target.base_token,
+            "topics_table": target.topics_table,
+            "runs_table": target.runs_table,
+            "url": target.url,
+        }
+        write_config(config_path, raw)
+        created = True
+        env.out(f"已创建看板：{target.url or target.base_token}（已写入配置）")
+    else:
+        env.out(f"已有看板：{target.url or target.base_token}（--new 另建一个）")
+    config.db_path.parent.mkdir(parents=True, exist_ok=True)
+    store = Store(config.db_path)
+    try:
+        with open(str(config.db_path) + ".lock", "a") as instance_lock:
+            try:
+                fcntl.flock(instance_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:  # the running bridge owns the rows; two writers would duplicate them
+                if created:
+                    env.out(f"bridge 正在运行：重启服务后开始同步（systemctl --user restart {setup.UNIT_NAME}）")
+                else:
+                    env.out("bridge 正在运行，看板由它自动更新")
+                return 0
+            runners = build_runners(config)
+
+            def resume(agent: str, folder: Path, thread_id: str) -> str:
+                runner = runners.get(agent)
+                return runner.resume_command(folder, thread_id) if runner is not None else ""
+
+            try:
+                topics, runs = DashboardSync(target, config.lark_cli, store, resume_command=resume, run=env.run).sync()
+            except lark.LarkError as exc:
+                raise CliError(f"写入多维表格失败：{exc}") from None
+            env.out(f"已写入 {topics} 个话题、{runs} 次运行；之后 bridge 运行时自动更新")
+    finally:
+        store.close()
     return 0
 
 
@@ -582,6 +699,7 @@ COMMANDS: dict[str, Callable[[argparse.Namespace, Env], int]] = {
     "doctor": command_check,
     "init-db": command_init_db,
     "add": command_add,
+    "dashboard": command_dashboard,
     "install-service": command_install_service,
 }
 

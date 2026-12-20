@@ -4,6 +4,18 @@
 
 ### Added
 
+- `feishu-bridge dashboard`: creates a Feishu Base as the lark-cli user and saves it in the config (`dashboard`); a
+  running bridge then mirrors every topic and every finished run into it, a few seconds after a run starts or ends
+  and every ten minutes. The 话题 table has a row per topic (status, project, latest request, who asked, agent and
+  model, last activity, runs, cost, a link that opens the topic, the command that continues it locally) with a kanban
+  by status and a view by project; its 优先级, 备注 and 归档 columns are the user's and never written (archived
+  topics are hidden in the views). The 运行记录 table has a row per run, and the 统计 dashboard charts them. Only
+  rows that changed are written; a row deleted in the Base comes back at its topic's next change. Titles and links
+  come from each topic's root message, looked up once. `feishu-bridge check` and the startup log show it.
+- `flag_topics`: when a run the lark-cli user started is done or failed, its topic goes into that user's Feishu 标记
+  list (a feed flag, as the user), where every flagged topic of every group is one click away; their next message in
+  the topic removes it. Needs `im:feed.flag:write` for the lark-cli user; without it flagging pauses for ten minutes
+  at a time, so granting the scope needs no restart. `feishu-bridge check` probes the scope.
 - `folders[].writers`: open_ids of non-owners whose runs in that folder's chat may write, as an owner's do. Only in
   that chat, and without owner commands (switching agent or model, `/new`, `/sessions`, `/follow`, approving).
   Writers are admitted even when `allowed_senders` lists others; the list reloads without a restart like the rest of

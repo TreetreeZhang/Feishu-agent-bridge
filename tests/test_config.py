@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from feishu_bridge.config import detect_default_agent, load_config, unknown_keys
+from feishu_bridge.config import DashboardTarget, detect_default_agent, load_config, unknown_keys
 
 
 def no_cli(_name):
@@ -201,6 +201,20 @@ class LegacyAndOwnerTests(ConfigCase):
                 self.load(self.minimal(direct_messages=value))
         raw = self.minimal(direct_messages={"path": str(scratch), "profle": "quick"})
         self.assertEqual(unknown_keys(raw), ["direct_messages.profle"])
+
+    def test_flag_topics_and_dashboard(self) -> None:
+        config = self.load(self.minimal())
+        self.assertEqual((config.flag_topics, config.dashboard), (False, None))
+        dashboard = {"base_token": "bas", "topics_table": "tbl1", "runs_table": "tbl2", "url": "https://x"}
+        config = self.load(self.minimal(flag_topics=True, dashboard=dashboard))
+        self.assertTrue(config.flag_topics)
+        self.assertEqual(config.dashboard, DashboardTarget("bas", "tbl1", "tbl2", "https://x"))
+        for value, message in (("bas", "必须是对象"), ({"base_token": "bas"}, "缺少 topics_table, runs_table")):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, message):
+                self.load(self.minimal(dashboard=value))
+        with self.assertRaisesRegex(ValueError, "flag_topics"):
+            self.load(self.minimal(flag_topics="yes"))
+        self.assertEqual(unknown_keys(self.minimal(dashboard={**dashboard, "tabel": "x"})), ["dashboard.tabel"])
 
     def test_owners_and_legacy_write_senders(self) -> None:
         self.assertEqual(self.load(self.minimal(owners=["ou_a"])).write_senders, frozenset({"ou_a"}))

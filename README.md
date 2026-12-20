@@ -97,6 +97,38 @@ feishu-bridge install-service            # 安装并启动 systemd 用户服务
 - 改了 `direct_messages` 要重启服务；目录要先建好。应用需要 `im:message.p2p_msg:readonly`（读取用户发给机器人的单聊消息），
   `lark-cli event consume im.message.receive_v1 --as bot --dry-run` 显示 `scopes_granted: ok` 即可。
 
+## 跨群总览：标记和多维表格看板
+
+项目一多，话题散在各个群里。两样东西帮你不用挨个翻群：
+
+**标记：哪些话题在等你。** 配置里加 `"flag_topics": true` 后，你发起的任务完成或失败时，机器人用你的身份把这个话题放进
+飞书左侧的「标记」列表（所有群的都在一起，点一下直接进话题）；你在那个话题里再发消息，它就移出。只标你自己发起的任务，
+别人发起的、你自己停止的不标。需要给 `lark-cli` 用户授权 `im:feed.flag:write`：
+
+```bash
+lark-cli auth login --scope "im:feed.flag:write"
+```
+
+没授权时不打标记，`feishu-bridge check` 会提示；授权后十分钟内自动开始，不用重启。
+
+**多维表格看板：全局一览。** 运行一次：
+
+```bash
+feishu-bridge dashboard          # 以 lark-cli 用户的身份建多维表格“Agent 看板”，写进配置
+```
+
+然后重启服务。之后 bridge 自动把每个话题和每次运行写进去（任务开始、结束后几秒内更新，每十分钟再对一次）：
+
+- **话题**表：一个话题一行：状态（运行中、已完成、失败、已停止、空闲）、项目、最近请求、发起人、agent 和模型、最后活动、
+  运行次数、花费、**进入话题**的链接（直接打开那个话题）、本地继续的命令。自带“看板”（按状态分列）和“按项目”视图，
+  都按最后活动排序。**优先级**、**备注**、**归档**三列留给你填，bridge 不会改；勾上归档的话题在视图里隐藏。
+  在表里删掉的行，这个话题下次有动静时会重新出现，想隐藏就用归档。
+- **运行记录**表：每次运行一行：请求、结果、花费、轮数、用时。
+- **统计**仪表盘：运行中的话题数、总花费、每天花费、各项目花费、运行结果分布。
+
+多维表格属于 `lark-cli` 登录的用户，可以像普通多维表格一样分享、加视图、加字段（新字段 bridge 不会碰）。
+`feishu-bridge dashboard --new` 另建一个并替换配置里的。
+
 ## 权限
 
 | 谁 | 能做什么 |
@@ -160,6 +192,8 @@ feishu-bridge install-service            # 安装并启动 systemd 用户服务
 | `disable_agent_sandbox` | `"auto"` | 是否跳过 Codex/Cursor 的 bwrap 沙箱；`auto` 按本机探测结果决定 |
 | `bot_open_id` | 自动探测 | 机器人 open_id |
 | `direct_messages` | 关闭 | `{"path": "<目录>"}`：主人可以私聊机器人派任务，在这个目录里运行，见[私聊机器人](#私聊机器人) |
+| `flag_topics` | `false` | 你发起的任务结束时把话题放进你的飞书「标记」列表，见[跨群总览](#跨群总览标记和多维表格看板) |
+| `dashboard` | 无 | 多维表格看板的位置，由 `feishu-bridge dashboard` 写入，不用手填 |
 
 服务运行时改了配置文件里的 `folders`（`feishu-bridge add` 新加的群、手动增删目录、`allowed_senders`、
 `writers`、`approvals`），几秒内自动生效，不用重启；文件写错时保留原来的绑定，日志里有警告。其他配置项改了要重启服务；
@@ -186,6 +220,7 @@ feishu-bridge install-service            # 安装并启动 systemd 用户服务
 | `feishu-bridge add <path> [--chat-id oc_xxx] [--name 群名]` | 绑定仓库，必要时创建话题群 |
 | `feishu-bridge install-service [--no-start] [--dry-run]` | 生成并启动 systemd 用户服务，记录当前 PATH |
 | `feishu-bridge check`（或 `doctor`） | 逐项检查 CLI、机器人身份、主人、群绑定和沙箱 |
+| `feishu-bridge dashboard [--name 名字] [--new]` | 建多维表格看板，汇总所有话题和运行，见[跨群总览](#跨群总览标记和多维表格看板) |
 | `feishu-bridge run` | 前台运行 |
 
 `install-service` 生成 `~/.config/systemd/user/feishu-codex-bridge.service`，把当前 shell 的 PATH 写进

@@ -15,6 +15,12 @@ from unittest import mock
 from feishu_bridge import cli, setup
 from feishu_bridge.config import load_config
 from feishu_bridge.lark import LarkError
+from feishu_bridge.store import Session, Store
+
+try:
+    from test_dashboard import FakeLarkCli
+except ModuleNotFoundError:  # run as tests.test_cli from the repository root
+    from tests.test_dashboard import FakeLarkCli
 
 
 def completed(stdout="", returncode=0):
@@ -38,6 +44,7 @@ class FakeSystem:
         self.user = "ou_owner"
         self.active = False
         self.chats = {}
+        self.lark = None  # answers other lark-cli calls when set (a FakeLarkCli)
 
     def which(self, name, path=None):
         if os.path.isabs(name):
@@ -56,6 +63,8 @@ class FakeSystem:
         self.commands.append(command)
         if command[-1] == "--version":
             return completed(f"{Path(command[0]).name} 1.2.3\n")
+        if self.lark is not None and Path(command[0]).name == "lark-cli":
+            return self.lark(command, **kwargs)
         if command[:2] == ["systemctl", "--user"]:
             if command[2] == "is-active":
                 return completed("active\n" if self.active else "inactive\n", 0 if self.active else 3)
@@ -286,6 +295,54 @@ class UnitRenderingTests(unittest.TestCase):
         self.assertEqual(settings(template), settings(generated))
 
 
+class DashboardCommandTests(CliCase):
+    def setUp(self):
+        super().setUp()
+        self.write_config({"bot_open_id": "ou_bot", "folders": [{"path": str(self.repo), "chat_id": "oc_a"}]})
+        self.fake.lark = FakeLarkCli()
+        self.db = self.home / ".local" / "state" / "feishu-codex-bridge" / "bridge.sqlite3"
+        store = Store(self.db)
+        store.save_session(Session("oc_a:om_root", str(self.repo), "oc_a", "om_root", "thread-1", agent="claude"))
+        store.close()
+
+    def test_creates_the_base_saves_it_in_the_config_and_fills_it(self):
+        self.assertEqual(self.cli("dashboard", "--name", "我的看板"), 0)
+        self.assertEqual(
+            self.read_config()["dashboard"],
+            {
+                "base_token": "base_new",
+                "topics_table": "tbl_topics",
+                "runs_table": "tbl_runs",
+                "url": "https://example.feishu.cn/base/base_new",
+            },
+        )
+        self.assertIn("已创建看板：https://example.feishu.cn/base/base_new", self.printed)
+        self.assertIn("已写入 1 个话题、0 次运行", self.printed)
+        row = self.fake.lark.rows("tbl_topics", "会话")["oc_a:om_root"]
+        self.assertEqual(row["本地继续"], f"cd {self.repo} && claude --resume thread-1")
+
+        self.fake.output.clear()
+        self.assertEqual(self.cli("dashboard"), 0)  # again: the same Base, nothing new to write
+        self.assertIn("已有看板", self.printed)
+        self.assertIn("已写入 0 个话题、0 次运行", self.printed)
+        self.assertEqual(len(self.fake.lark.named("+base-create")), 1)
+
+    def test_a_running_bridge_is_left_to_sync(self):
+        import fcntl
+
+        with open(str(self.db) + ".lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(self.cli("dashboard"), 0)
+        self.assertIn("重启服务后开始同步", self.printed)
+        self.assertEqual(self.fake.lark.named("+record-batch-create"), [])
+
+    def test_a_failed_create_leaves_the_config_alone(self):
+        self.fake.lark.failing.add("+base-create")
+        self.assertEqual(self.cli("dashboard"), 1)
+        self.assertIn("创建多维表格失败", self.stderr.getvalue())
+        self.assertNotIn("dashboard", self.read_config())
+
+
 class CheckTests(CliCase):
     def setUp(self):
         super().setUp()
@@ -305,6 +362,29 @@ class CheckTests(CliCase):
         self.assertIn("· 后台服务未安装", text)
         self.assertIn("一切就绪", text)
         self.assertNotIn("✗", text)
+
+    def test_flags_and_dashboard(self):
+        self.assertEqual(self.cli("check"), 0)
+        self.assertIn("· 标记：关闭", self.printed)
+        self.assertIn("· 看板：未建（feishu-bridge dashboard", self.printed)
+        raw = self.read_config()
+        raw.update(flag_topics=True, dashboard={"base_token": "b", "topics_table": "t", "runs_table": "r", "url": "U"})
+        self.write_config(raw)
+        self.fake.lark = FakeLarkCli()
+        self.fake.output.clear()
+        self.assertEqual(self.cli("check"), 0)
+        self.assertIn("✓ 标记：开启", self.printed)
+        self.assertIn("✓ 看板：U（bridge 运行时自动更新）", self.printed)
+        probe = self.fake.lark.named("+flag-create")[0]
+        self.assertIn("--dry-run", probe)
+        self.fake.lark.failing.update({"+flag-create", "+base-get"})
+        self.fake.output.clear()
+        self.assertEqual(self.cli("check"), 1)
+        self.assertIn(
+            '✗ 标记：lark-cli 用户不能打标记（+flag-create broke）→ lark-cli auth login --scope "im:feed.flag:write"',
+            self.printed,
+        )
+        self.assertIn("✗ 看板：lark-cli 用户打不开配置的多维表格", self.printed)
 
     def test_doctor_alias_and_failures(self):
         del self.fake.installed["lark-cli"]

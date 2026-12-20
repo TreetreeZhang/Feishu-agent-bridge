@@ -230,6 +230,7 @@ class AgentRuns(BridgeCore):
         results: list[AgentResult] = []
 
         def counted(task: RunningTask) -> AgentResult:
+            self._dashboard_changed()  # registered as running by now
             result = body(task)
             results.append(result)
             return result
@@ -241,6 +242,24 @@ class AgentRuns(BridgeCore):
         finally:
             if info is not None:
                 self._record_run(incoming, info, started, outcome, results[-1] if results else None)
+            if outcome in ("done", "failed"):  # a stop was seen by whoever stopped it; a restart continues the run
+                self._flag_answered(incoming)
+            self._dashboard_changed()
+
+    def _flag_answered(self, incoming: Incoming) -> None:
+        if self.flags is None:
+            return
+        try:
+            self.flags.answered(
+                incoming.key,
+                incoming.chat_id,
+                incoming.root_id,
+                incoming.message_id,
+                incoming.sender_id,
+                incoming.binding.direct,
+            )
+        except Exception:  # noqa: BLE001 - flags are best effort
+            LOGGER.warning("could not flag %s", incoming.key, exc_info=True)
 
     def _record_run(
         self, incoming: Incoming, info: RunInfo, started: float, outcome: str, result: AgentResult | None

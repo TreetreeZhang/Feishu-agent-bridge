@@ -34,6 +34,8 @@ KNOWN_KEYS = frozenset(
         "agent_profiles",
         "api_profiles",
         "approvals",
+        "flag_topics",
+        "dashboard",
         "lark_cli",
         "claude_cli",
         "codex_cli",
@@ -60,6 +62,7 @@ KNOWN_KEYS = frozenset(
 )
 FOLDER_KEYS = frozenset({"path", "chat_id", "allowed_senders", "approvals", "writers"})
 DIRECT_KEYS = frozenset({"path"})
+DASHBOARD_KEYS = frozenset({"base_token", "topics_table", "runs_table", "url"})
 
 
 @dataclass(frozen=True)
@@ -84,6 +87,16 @@ class AgentProfile:
 
 
 BUILTIN_PROFILES = tuple(AgentProfile(agent, agent) for agent in SUPPORTED_AGENTS)
+
+
+@dataclass(frozen=True)
+class DashboardTarget:
+    """The Feishu Base the bridge mirrors its topics and runs into (written by `feishu-bridge dashboard`)."""
+
+    base_token: str
+    topics_table: str
+    runs_table: str
+    url: str = ""
 
 
 @dataclass(frozen=True)
@@ -117,6 +130,9 @@ class BridgeConfig:
     direct_path: Path | None = None
     # Memory limit of each agent run, as systemd MemoryMax ("36G", "60%"); None: no limit of its own.
     agent_memory_max: str | None = None
+    # Flag a topic in the lark-cli user's Feishu 标记 list when a run they started ends; their next message clears it.
+    flag_topics: bool = False
+    dashboard: DashboardTarget | None = None  # None: no Base mirror
 
     def profile(self, name: str) -> AgentProfile:
         for profile in self.profiles:
@@ -265,6 +281,20 @@ def _parse_direct(raw: dict) -> Path | None:
     return folder
 
 
+def _parse_dashboard(raw: dict) -> DashboardTarget | None:
+    """`"dashboard": {"base_token", "topics_table", "runs_table"}`, as `feishu-bridge dashboard` writes it."""
+    value = raw.get("dashboard")
+    if value is None or value is False:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("dashboard 必须是对象：运行 feishu-bridge dashboard 自动生成")
+    fields = {key: str(value.get(key) or "").strip() for key in ("base_token", "topics_table", "runs_table", "url")}
+    missing = [key for key in ("base_token", "topics_table", "runs_table") if not fields[key]]
+    if missing:
+        raise ValueError(f"dashboard 缺少 {', '.join(missing)}：运行 feishu-bridge dashboard 重新生成")
+    return DashboardTarget(**fields)
+
+
 def _parse_profiles(raw: dict) -> tuple[AgentProfile, ...]:
     """Built-in claude/codex/cursor profiles, overridden or extended by the user's profiles."""
     # api_profiles is the pre-0.2 name; agent_profiles wins when both are present.
@@ -322,6 +352,9 @@ def unknown_keys(raw: dict) -> list[str]:
     direct = raw.get("direct_messages")
     if isinstance(direct, dict):
         unknown.extend(f"direct_messages.{key}" for key in direct if key not in DIRECT_KEYS)
+    dashboard = raw.get("dashboard")
+    if isinstance(dashboard, dict):
+        unknown.extend(f"dashboard.{key}" for key in dashboard if key not in DASHBOARD_KEYS)
     return unknown
 
 
@@ -414,4 +447,6 @@ def load_config(
         claude_projects_dir=_expand_path(_string(raw, "claude_projects_dir", "~/.claude/projects")),
         direct_path=_parse_direct(raw),
         agent_memory_max=_parse_memory_max(raw),
+        flag_topics=_optional_bool(raw.get("flag_topics"), "flag_topics") or False,
+        dashboard=_parse_dashboard(raw),
     )

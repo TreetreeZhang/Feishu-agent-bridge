@@ -113,6 +113,7 @@ class ControlCommands(BridgeCore):
             LOGGER.info("ignoring duplicate message: %s", incoming.message_id)
             return
         self._remember_direct_chat(incoming)
+        self._seen(incoming)
         try:
             text = self._control(incoming, *command)
             if text:

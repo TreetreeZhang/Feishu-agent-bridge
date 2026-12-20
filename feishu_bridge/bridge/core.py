@@ -20,6 +20,8 @@ from feishu_bridge.sync import SessionMirror, claude_live_sessions
 
 if TYPE_CHECKING:
     from feishu_bridge.approval import ApprovalBroker
+    from feishu_bridge.dashboard import DashboardSync, Running
+    from feishu_bridge.flags import TopicFlags
 
 LOGGER = logging.getLogger(__name__)
 
@@ -115,6 +117,9 @@ class BridgeCore:
         self.follow_lock = threading.Lock()  # one /follow at a time: ownership check, new topic, binding
         # Inbound attachment downloads and the per-run outbox, next to the database. Replaced in tests.
         self.attachments = AttachmentStore(files_root(config.db_path), config.lark_cli, config.identity)
+        # Set by the CLI when configured: the Base mirror of topics and runs, and 标记 for the lark-cli user.
+        self.dashboard: DashboardSync | None = None
+        self.flags: TopicFlags | None = None
 
     def watch_config(self, path: Path) -> None:
         """Re-read the folder bindings from `path` whenever it changes (see refresh_bindings)."""
@@ -199,6 +204,33 @@ class BridgeCore:
             known = ", ".join(sorted(self.runners))
             raise ValueError(f"未知 agent：{name}；可用 agent：{known}")
         return runner
+
+    def dashboard_running(self) -> dict[str, Running]:
+        """Runs in progress by topic, for the dashboard: who asked what, and since when (from the run journal)."""
+        from feishu_bridge.dashboard import Running
+
+        with self.running_lock:
+            tasks = dict(self.running)
+        journal = {record.session_key: record for record in self.store.unfinished_runs()}
+        now, clock = time.time(), time.monotonic()
+        running = {}
+        for key, task in tasks.items():
+            record = journal.get(key)
+            started = record.started_at if record is not None else now - (clock - task.started)
+            running[key] = Running(task.sender_id, record.prompt if record is not None else "", started)
+        return running
+
+    def _dashboard_changed(self) -> None:
+        if self.dashboard is not None:
+            self.dashboard.changed()
+
+    def _seen(self, incoming: Incoming) -> None:
+        """A message reached the topic: it is no longer waiting in its sender's 标记 list."""
+        if self.flags is not None:
+            try:
+                self.flags.seen(incoming.key, incoming.sender_id)
+            except Exception:  # noqa: BLE001 - flags are best effort
+                LOGGER.warning("could not clear the flag of %s", incoming.key, exc_info=True)
 
     def _running_task(self, key: str) -> RunningTask | None:
         with self.running_lock:
