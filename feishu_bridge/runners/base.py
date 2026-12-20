@@ -72,7 +72,10 @@ class RunHooks:
 class AgentResult:
     thread_id: str
     text: str
-    cost_usd: float | None = None
+    cost_usd: float | None = None  # this run's cost
+    # What the agent reports its whole session has cost so far (Claude: total_cost_usd, which keeps counting
+    # across resumes); the bridge turns it into cost_usd with the total it saw after the session's previous run.
+    session_cost_usd: float | None = None
     turns: int | None = None
     duration_seconds: float | None = None
 

@@ -11,7 +11,8 @@ except ModuleNotFoundError:  # run as tests.test_cost from the repository root
     from tests.test_bridge import FakeRunner, make_bridge, make_config, make_runners, message
 
 from feishu_bridge.config import AgentProfile, FolderBinding
-from feishu_bridge.runners.base import AgentError
+from feishu_bridge.runners.base import AgentError, AgentResult
+from feishu_bridge.store import Session, Store
 
 
 def stat(folder: Path, **values) -> dict:
@@ -75,6 +76,28 @@ class RunStatsTests(unittest.TestCase):
         self.assertEqual((handoff["cost_usd"], handoff["turns"]), (0.84, 24))
         self.assertEqual(handoff["request"], "/use new（交接）")
 
+    def test_a_claude_session_total_becomes_each_runs_own_cost(self) -> None:
+        def total(value: float, thread: str = "claude-thread"):
+            def run(request, hooks):
+                if request.thread_id != thread and hooks.on_session:
+                    hooks.on_session(thread)
+                return AgentResult(thread, "ok", session_cost_usd=value, turns=1)
+
+            return run
+
+        # Claude's total_cost_usd keeps counting across resumes; a smaller total is a new session.
+        script = [total(1.0), total(1.5), total(1.75), total(0.25, "claude-thread-2")]
+        bridge, _, lark = make_bridge(
+            make_config(self.folder, default_profile="claude"), make_runners(claude=FakeRunner("claude", script))
+        )
+        bridge.handle_event(message("om_root", "开始"))
+        for index in range(3):
+            bridge.handle_event(message(f"om_{index}", "继续", root_id="om_root"))
+        runs = bridge.store.runs_since(0)
+        self.assertEqual([run["cost_usd"] for run in runs], [1.0, 0.5, 0.25, 0.25])
+        self.assertEqual([run["session_cost_usd"] for run in runs], [1.0, 1.5, 1.75, 0.25])
+        self.assertTrue(any("$0.50" in text for text in lark.texts() + [text for _, text in lark.edits]))
+
     def test_a_broken_store_does_not_break_the_run(self) -> None:
         bridge, _, lark = make_bridge(make_config(self.folder))
 
@@ -137,3 +160,47 @@ class CostCommandTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RecordedTotalsTests(unittest.TestCase):
+    """Rows recorded before session_cost_usd existed held Claude's session total as the run's cost."""
+
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.folder = Path(temp.name)
+        self.path = self.folder / "bridge.sqlite3"
+
+    def reopen(self) -> Store:
+        store = Store(self.path)
+        self.addCleanup(store.close)
+        return store
+
+    def test_totals_become_run_costs_at_startup_once(self) -> None:
+        store = self.reopen()
+        for root in ("om_new", "om_old"):
+            thread = root.replace("om_", "thread-")
+            store.save_session(Session(f"oc_chat:{root}", str(self.folder), "oc_chat", root, thread, agent="claude"))
+        now = time.time()
+        # A session started by its first recorded run (created after it began), resumed twice.
+        for offset, total in ((-90, 2.0), (-60, 2.5), (-30, 3.5)):
+            store.record_run(stat(self.folder, session_key="oc_chat:om_new", cost_usd=total, ended_at=now + offset))
+        # A session that already existed: its first recorded total includes earlier, unrecorded runs.
+        for offset, total in ((100, 10.0), (130, 11.0)):
+            store.record_run(stat(self.folder, session_key="oc_chat:om_old", cost_usd=total, ended_at=now + offset))
+        store.close()
+
+        for _ in range(2):  # converting again changes nothing
+            store = self.reopen()
+            runs = store.runs_since(0)
+            new = [run["cost_usd"] for run in runs if run["session_key"] == "oc_chat:om_new"]
+            old = [run["cost_usd"] for run in runs if run["session_key"] == "oc_chat:om_old"]
+            self.assertEqual(new, [2.0, 0.5, 1.0])
+            self.assertEqual(old, [None, 1.0])
+            self.assertEqual([run["session_cost_usd"] for run in runs], [2.0, 2.5, 3.5, 10.0, 11.0])
+            store.close()
+
+        store = self.reopen()  # the next run of each session is priced against its last total
+        self.assertEqual(store.swap_session_cost("claude", "thread-new", 4.0), 3.5)
+        self.assertEqual(store.swap_session_cost("claude", "thread-old", 12.0), 11.0)
+        self.assertIsNone(store.swap_session_cost("claude", "thread-unknown", 1.0))

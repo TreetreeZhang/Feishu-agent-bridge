@@ -191,7 +191,7 @@ class AgentRuns(BridgeCore):
         retried = False
         while True:
             try:
-                return runner.run(make_request(), hooks)
+                return self._priced(runner.name, runner.run(make_request(), hooks))
             except TransientAgentError as exc:
                 if retried or cancel.is_set():
                     raise
@@ -202,6 +202,19 @@ class AgentRuns(BridgeCore):
                 if cancel.wait(delay):
                     raise AgentCancelled("已停止") from exc
                 progress.status("")
+
+    def _priced(self, agent: str, result: AgentResult) -> AgentResult:
+        """The result with this run's cost, from the session total the agent reports (Claude keeps adding to it)."""
+        total = result.session_cost_usd
+        if total is None or not result.thread_id:
+            return result
+        try:
+            before = self.store.swap_session_cost(agent, result.thread_id, total)
+        except Exception:  # noqa: BLE001 - statistics must never break a run
+            LOGGER.warning("could not price the run of %s session %s", agent, result.thread_id, exc_info=True)
+            return result
+        # A smaller total than remembered cannot continue that session: count it whole.
+        return replace(result, cost_usd=total - before if before is not None and before <= total else total)
 
     def _run_with_progress(
         self,
@@ -249,6 +262,7 @@ class AgentRuns(BridgeCore):
                     "request": request,
                     "outcome": outcome,
                     "cost_usd": result.cost_usd if result is not None else None,
+                    "session_cost_usd": result.session_cost_usd if result is not None else None,
                     "turns": result.turns if result is not None else None,
                     "started_at": started,
                     "ended_at": time.time(),

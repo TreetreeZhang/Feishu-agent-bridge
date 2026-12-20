@@ -18,6 +18,10 @@
   run, and every `/use` handover (its summary and the new session together), is now recorded in the `run_stats`
   table with its outcome, cost, turns and timing; runs from before this version are not counted. Runs that failed or
   were stopped, and agents that report no cost, are counted without a cost. The 常用功能 card has a 💰 花费 button.
+  Claude reports what its whole session has cost so far (`total_cost_usd` keeps counting across resumes), so a run
+  is counted, and shown on its answer card, as the difference to the session's total after its previous run
+  (`session_costs` keeps the last total of each session). Rows recorded with the session total are converted at
+  startup; a topic's first recorded run whose session had already run before has no cost, since its share is unknown.
 - `agent_memory_max` (e.g. `"60%"` or `"36G"`): each agent run gets its own systemd scope with that memory limit (no
   swap), bound to the bridge service. When a run fills it, the kernel kills the hungriest process in that run only,
   usually a test or build the agent started, instead of the machine swapping to a halt or the whole service being

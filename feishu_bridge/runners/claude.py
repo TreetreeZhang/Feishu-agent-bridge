@@ -143,7 +143,7 @@ class SubprocessClaude:
         return AgentResult(
             thread_id=parser.state.thread_id,
             text=text,
-            cost_usd=parser.cost_usd,
+            session_cost_usd=parser.session_cost_usd,
             turns=parser.turns,
             duration_seconds=parser.duration_seconds,
         )
@@ -158,7 +158,7 @@ class ClaudeEventParser:
         self.finished = False
         self.result = ""
         self.error: AgentError | None = None
-        self.cost_usd: float | None = None
+        self.session_cost_usd: float | None = None  # total_cost_usd: the whole session's, not this run's
         self.turns: int | None = None
         self.duration_seconds: float | None = None
         self._message_id = ""
@@ -202,7 +202,7 @@ class ClaudeEventParser:
         self.finished = True
         self.state.session(event.get("session_id"))
         if isinstance(event.get("total_cost_usd"), (int, float)):
-            self.cost_usd = float(event["total_cost_usd"])
+            self.session_cost_usd = float(event["total_cost_usd"])
         if isinstance(event.get("num_turns"), int):
             self.turns = event["num_turns"]
         if isinstance(event.get("duration_ms"), (int, float)):

@@ -154,6 +154,13 @@ class Store:
                     ended_at REAL NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS run_stats_ended ON run_stats(ended_at);
+                CREATE TABLE IF NOT EXISTS session_costs (
+                    agent TEXT NOT NULL,
+                    thread_id TEXT NOT NULL,
+                    total_usd REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (agent, thread_id)
+                );
                 CREATE TABLE IF NOT EXISTS direct_chats (
                     chat_id TEXT PRIMARY KEY,
                     sender_id TEXT NOT NULL,
@@ -163,13 +170,19 @@ class Store:
             )
             self._add_missing_columns("sessions", ("profile", "agent", "model_override"))
             self._add_missing_columns("session_history", ("profile", "agent"))
+            if "session_cost_usd" not in self._columns("run_stats"):
+                self.db.execute("ALTER TABLE run_stats ADD COLUMN session_cost_usd REAL")
+            self._convert_session_totals()
 
     def close(self) -> None:
         with self.lock:
             self.db.close()
 
+    def _columns(self, table: str) -> set[str]:
+        return {row[1] for row in self.db.execute(f"PRAGMA table_info({table})")}
+
     def _add_missing_columns(self, table: str, names: tuple[str, ...]) -> None:
-        columns = {row[1] for row in self.db.execute(f"PRAGMA table_info({table})")}
+        columns = self._columns(table)
         for name in names:
             if name not in columns:
                 self.db.execute(f"ALTER TABLE {table} ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
@@ -218,12 +231,79 @@ class Store:
         """One finished agent run for /cost: who, where, which agent and model, outcome, cost and turns."""
         columns = (
             "message_id session_key folder_path direct sender_id profile agent model request outcome "
-            "cost_usd turns started_at ended_at"
+            "cost_usd session_cost_usd turns started_at ended_at"
         ).split()
         with self.lock, self.db:
             self.db.execute(
                 f"INSERT INTO run_stats({', '.join(columns)}) VALUES ({', '.join('?' for _ in columns)})",
-                tuple(stats[name] for name in columns),
+                tuple(stats.get(name) for name in columns),
+            )
+
+    def swap_session_cost(self, agent: str, thread_id: str, total: float) -> float | None:
+        """Remember what an agent session has cost in total; returns the total remembered before, if any."""
+        with self.lock, self.db:
+            row = self.db.execute(
+                "SELECT total_usd FROM session_costs WHERE agent = ? AND thread_id = ?", (agent, thread_id)
+            ).fetchone()
+            self.db.execute(
+                """
+                INSERT INTO session_costs(agent, thread_id, total_usd, updated_at) VALUES (?, ?, ?, ?)
+                ON CONFLICT(agent, thread_id) DO UPDATE SET total_usd=excluded.total_usd, updated_at=excluded.updated_at
+                """,
+                (agent, thread_id, total, time.time()),
+            )
+        return row["total_usd"] if row is not None else None
+
+    def _convert_session_totals(self) -> None:
+        """Turn session totals recorded as a run's cost (rows without session_cost_usd) into the run's own cost.
+
+        Claude's total_cost_usd keeps counting across resumes, so those rows hold the session's running total.
+        Such a row is the first of its topic's runs with that agent, or the difference to the one before. A first
+        row whose session already existed when the run started also counts earlier, unrecorded runs; its cost
+        becomes unknown (NULL). The totals also seed session_costs, so the next run is priced against them.
+        """
+        old = self.db.execute(
+            "SELECT 1 FROM run_stats WHERE cost_usd IS NOT NULL AND session_cost_usd IS NULL LIMIT 1"
+        ).fetchone()
+        if old is None:
+            return
+        created = dict(self.db.execute("SELECT session_key, created_at FROM sessions").fetchall())
+        rows = self.db.execute(
+            """
+            SELECT id, session_key, agent, cost_usd, session_cost_usd, started_at, ended_at FROM run_stats
+            WHERE cost_usd IS NOT NULL OR session_cost_usd IS NOT NULL ORDER BY started_at, id
+            """
+        ).fetchall()
+        latest: dict[tuple[str, str], tuple[float, float]] = {}  # (topic, agent) -> (total, when)
+        for row in rows:
+            group = (row["session_key"], row["agent"])
+            if row["session_cost_usd"] is not None:  # recorded by this version: already a run's own cost
+                latest[group] = (row["session_cost_usd"], row["ended_at"])
+                continue
+            total = row["cost_usd"]
+            before = latest.get(group)
+            if before is not None and before[0] <= total:
+                cost = total - before[0]
+            elif before is None and created.get(row["session_key"], row["started_at"]) < row["started_at"]:
+                cost = None
+            else:  # a new session (a smaller total than the previous one means the topic started another)
+                cost = total
+            latest[group] = (total, row["ended_at"])
+            self.db.execute(
+                "UPDATE run_stats SET cost_usd = ?, session_cost_usd = ? WHERE id = ?", (cost, total, row["id"])
+            )
+        sessions = "SELECT session_key, agent, codex_thread_id FROM sessions WHERE codex_thread_id != ''"
+        for session in self.db.execute(sessions).fetchall():
+            seen = latest.get((session["session_key"], session["agent"]))
+            if seen is None:
+                continue
+            self.db.execute(
+                """
+                INSERT INTO session_costs(agent, thread_id, total_usd, updated_at) VALUES (?, ?, ?, ?)
+                ON CONFLICT(agent, thread_id) DO UPDATE SET total_usd=excluded.total_usd, updated_at=excluded.updated_at
+                WHERE excluded.updated_at > session_costs.updated_at
+                """,
+                (session["agent"], session["codex_thread_id"], *seen),
             )
 
     def runs_since(self, since: float) -> list[dict]:

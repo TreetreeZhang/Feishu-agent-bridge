@@ -628,7 +628,7 @@ class ClaudeRunnerTests(unittest.TestCase):
         self.assertEqual(recorder.steps, ["读取: hello.txt"])
         self.assertEqual(recorder.texts, ["banana-42"])
         self.assertEqual((parser.result, parser.turns, parser.duration_seconds), ("banana-42", 2, 4.746))
-        self.assertAlmostEqual(parser.cost_usd, 0.00076019)
+        self.assertAlmostEqual(parser.session_cost_usd, 0.00076019)
         self.assertIsNone(parser.error)
 
     def test_parser_on_captured_error_sample(self) -> None:
@@ -692,7 +692,8 @@ class ClaudeRunnerTests(unittest.TestCase):
         self.assertEqual(result.thread_id, "6c67414a-2784-4dbd-84aa-337fe651e042")
         self.assertEqual(result.text, "banana-42")
         self.assertEqual((result.turns, result.duration_seconds), (2, 4.746))
-        self.assertAlmostEqual(result.cost_usd, 0.00076019)
+        self.assertAlmostEqual(result.session_cost_usd, 0.00076019)
+        self.assertIsNone(result.cost_usd)  # the bridge works out the run's share
         self.assertEqual(recorder.steps, ["读取: hello.txt"])
         self.assertEqual(fake.argv()[-2:], ["--", "读 hello.txt"])
 

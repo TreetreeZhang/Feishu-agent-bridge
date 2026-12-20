@@ -104,6 +104,7 @@ class TopicCommands(BridgeCore):
             self.store.record_migration(session, summary)
             self.store.save_session(self._new_session(incoming, result.thread_id, target))
             # The handover costs both runs; the result card and /cost show the sum.
+            handoff, result = self._priced(old_agent, handoff), self._priced(target.agent, result)
             costs = [item.cost_usd for item in (handoff, result) if item.cost_usd is not None]
             turns = [item.turns for item in (handoff, result) if item.turns is not None]
             return replace(result, cost_usd=sum(costs) if costs else None, turns=sum(turns) if turns else None)
