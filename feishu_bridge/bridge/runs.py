@@ -8,6 +8,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 
+from feishu_bridge.attachments import Attachment
 from feishu_bridge.bridge.core import BridgeCore, Incoming, RunningTask
 from feishu_bridge.bridge.prompts import RESUME_PROMPT, build_prompt
 from feishu_bridge.cards import action_value
@@ -75,10 +76,11 @@ class AgentRuns(BridgeCore):
             request_text = original = pending.prompt
         else:
             request_text = original = incoming.text
-            if incoming.attachments:
+            quoted_id, quoted = self._quoted_attachments(incoming, session)
+            if incoming.attachments or quoted:
                 # The saved request names the downloaded files, so /retry and a resume keep them (kept 7 days).
                 request_text = original = self.attachments.receive(
-                    key, incoming.message_id, incoming.text, incoming.attachments
+                    key, incoming.message_id, incoming.text, incoming.attachments, quoted_id=quoted_id, quoted=quoted
                 )
             self.store.save_pending_request(key, request_text, incoming.sender_id)
         model_override = session.model_override if session is not None else ""
@@ -215,6 +217,21 @@ class AgentRuns(BridgeCore):
             return result
         # A smaller total than remembered cannot continue that session: count it whole.
         return replace(result, cost_usd=total - before if before is not None and before <= total else total)
+
+    def _quoted_attachments(self, incoming: Incoming, session: Session | None) -> tuple[str, tuple[Attachment, ...]]:
+        """(id, attachments) of the message this one quotes, when its files are new to the conversation.
+
+        A follow-up in a conversation's thread replies to the root it began with, so that is not looked up again,
+        nor a message whose files this topic already received.
+        """
+        quoted_id = incoming.reply_to
+        if not quoted_id or quoted_id == incoming.message_id:
+            return "", ()
+        if session is not None and quoted_id == incoming.root_id:
+            return "", ()
+        if self.attachments.has_received(incoming.key, quoted_id):
+            return "", ()
+        return quoted_id, self.attachments.quoted_attachments(incoming.chat_id, quoted_id)
 
     def _run_with_progress(
         self,

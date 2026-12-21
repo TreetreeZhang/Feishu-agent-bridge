@@ -64,6 +64,7 @@ class FakeLarkCli:
         self.content = content
         self.replies: list[subprocess.CompletedProcess] = []  # queued results for uploads
         self.on_upload = None  # called with the command before an upload is answered
+        self.messages: dict[str, dict] = {}  # what `+messages-mget` returns, by message id
 
     def __call__(self, command, **kwargs):
         command = list(command)
@@ -76,6 +77,11 @@ class FakeLarkCli:
             target = cwd / name
             target.write_bytes(self.content)
             return ok({"saved_path": str(target.resolve()), "size_bytes": len(self.content)})
+        if "+messages-mget" in command:
+            found = self.messages.get(flag(command, "--message-ids"))
+            if isinstance(found, subprocess.CompletedProcess):
+                return found
+            return ok({"messages": [found] if found else [], "total": 1 if found else 0})
         if self.on_upload is not None:
             self.on_upload(command)
         if self.replies:
@@ -547,6 +553,69 @@ class BridgeAttachmentTests(unittest.TestCase):
         self.assertIn(str(bridge.attachments.topic_dir("oc_chat:om_post") / "om_post/2/data.csv"), second)
         self.assertEqual(len(self.downloads()), 2)  # nothing downloaded again
         self.assertEqual(runners["codex"].requests[1].extra_dirs[0], bridge.attachments.topic_dir("oc_chat:om_post"))
+
+    def quoted_file(self, message_id: str = "om_file", chat_id: str = "oc_chat", **extra) -> None:
+        """A file message as `im +messages-mget` returns it."""
+        self.cli.messages[message_id] = {
+            "message_id": message_id,
+            "chat_id": chat_id,
+            "msg_type": "file",
+            "content": '<file key="file_v3_req" name="3D.pdf"/>',
+            "deleted": False,
+            **extra,
+        }
+
+    def test_a_request_quoting_a_file_gets_the_file_and_its_thread_continues(self) -> None:
+        """Feishu sends a file and a question quoting it as two messages; the question alone @-mentions the bot."""
+        bridge, runners, _ = self.bridge()
+        self.quoted_file()
+        bridge.handle_event(message("om_q", "@_user_1 分析一下这个需求", root_id="om_file", reply_to="om_file"))
+        (first,) = runners["codex"].requests
+        saved = bridge.attachments.topic_dir("oc_chat:om_file") / "om_file/1/3D.pdf"
+        self.assertIn(f"- [附件1] 引用消息里的文件 3D.pdf：{saved}", first.prompt)
+        self.assertIn("分析一下这个需求", first.prompt)
+        (download,) = self.downloads()
+        self.assertEqual(flag(download, "--message-id"), "om_file")  # the resource belongs to the quoted message
+        self.assertEqual(first.extra_dirs[0], bridge.attachments.topic_dir("oc_chat:om_file"))
+
+        # The answer opens a thread under the question; a reply there, even without @, continues the conversation.
+        follow_up = message("om_more", "再细一点", root_id="om_q", reply_to="om_q", mentions=[])
+        self.assertTrue(bridge.accepts(follow_up))
+        bridge.handle_event(follow_up)
+        second = runners["codex"].requests[1]
+        self.assertEqual(second.thread_id, "codex-thread-1")
+        self.assertEqual(len(self.downloads()), 1)
+        self.assertIsNotNone(bridge.store.get_session("oc_chat:om_file"))
+        self.assertIsNone(bridge.store.get_session("oc_chat:om_q"))
+
+        # Quoting the same file again in this conversation does not download it twice.
+        bridge.handle_event(message("om_again", "@_user_1 第二页呢", root_id="om_q", reply_to="om_file"))
+        self.assertNotIn("引用消息里的", runners["codex"].requests[2].prompt)
+        self.assertEqual(len(self.downloads()), 1)
+
+    def test_quoted_messages_of_other_chats_or_deleted_or_unreadable_add_nothing(self) -> None:
+        bridge, runners, _ = self.bridge()
+        self.quoted_file("om_elsewhere", chat_id="oc_other")
+        self.quoted_file("om_gone", deleted=True)
+        self.cli.messages["om_broken"] = failed("no permission", 230027)
+        for index, quoted in enumerate(("om_elsewhere", "om_gone", "om_broken", "om_unknown")):
+            event = message(f"om_q{index}", "@_user_1 看看", root_id=quoted, reply_to=quoted)
+            if quoted == "om_broken":
+                with self.assertLogs("feishu_bridge.attachments", "WARNING"):
+                    bridge.handle_event(event)
+            else:
+                bridge.handle_event(event)
+            prompt = runners["codex"].requests[index].prompt
+            self.assertIn("看看", prompt)
+            self.assertNotIn("附件", prompt)
+        self.assertEqual(self.downloads(), [])
+
+    def test_a_plain_follow_up_does_not_look_up_its_root_again(self) -> None:
+        bridge, runners, _ = self.bridge()
+        bridge.handle_event(message("om_root", "@_user_1 开始"))
+        bridge.handle_event(message("om_next", "@_user_1 继续", root_id="om_root", reply_to="om_root"))
+        self.assertEqual(len(runners["codex"].requests), 2)
+        self.assertFalse([command for command, _ in self.cli.calls if "+messages-mget" in command])
 
     def test_outbox_files_are_sent_after_the_answer(self) -> None:
         bridge, runners, lark = self.bridge()

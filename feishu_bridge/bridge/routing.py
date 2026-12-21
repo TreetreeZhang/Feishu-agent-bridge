@@ -43,8 +43,25 @@ class Routing(BridgeCore):
         """
         if not event.get("root_id") or event.get("mentions") or "@_all" in content or "@所有人" in content:
             return False
-        key, _ = self.session_key(event)
+        key, _ = self._topic_key(event)
+        return self._known_topic(key)
+
+    def _known_topic(self, key: str) -> bool:
         return self.store.get_session(key) is not None or self.store.get_pending_request(key) is not None
+
+    def _topic_key(self, event: dict[str, Any]) -> tuple[str, str]:
+        """(session key, root id) of the conversation a message belongs to.
+
+        Usually its root's. A request that quotes another message outside a thread is keyed by that message,
+        but the bot answers in a thread under the request itself; messages in that thread are keyed by the
+        request, which _handle_incoming recorded as an alias of the conversation.
+        """
+        key, root_id = self.session_key(event)
+        if not self._known_topic(key):
+            target = self.store.session_alias(key)
+            if target and ":" in target:
+                return target, target.split(":", 1)[1]
+        return key, root_id
 
     @staticmethod
     def session_key(event: dict[str, Any]) -> tuple[str, str]:
@@ -88,7 +105,7 @@ class Routing(BridgeCore):
                 tokens.append(str(item["key"]))
             if item.get("name"):
                 tokens.append(f"@{item['name']}")
-        key, root_id = self.session_key(event)
+        key, root_id = self._topic_key(event)
         # Image/file markers ("[Image: img_x]" is non-empty content) become [附件N] placeholders.
         text, attachments = parse_content(str(event.get("message_type") or ""), content)
         return Incoming(
@@ -102,6 +119,7 @@ class Routing(BridgeCore):
             text=strip_mention(text, tokens) if bot_mentions else text.strip(),
             owner=sender_id in self.config.write_senders,
             attachments=attachments,
+            reply_to=str(event.get("reply_to") or ""),
         )
 
     @staticmethod

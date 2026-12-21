@@ -59,6 +59,11 @@
 
 ### Fixed
 
+- A request that quotes (replies to) a message with images or files gets those files too. Feishu sends a file and a
+  question about it as two messages, and only the question @-mentions the bot, so the agent never saw the file; it
+  now downloads the quoted message's attachments (same chat only, once per conversation), including for read-only
+  members. Replies in the thread opened under such a request now continue its conversation instead of starting a
+  new one with no context.
 - A brief network failure no longer drops a request. Feishu calls that cannot reach Feishu (lark-cli reports a
   `network` error: DNS, TLS handshake timeout, EOF) are retried three times, after 2, 5 and 15 seconds, with the same
   idempotency key, so a reply that did go through is not sent twice. Before, one failed call could end the run, for

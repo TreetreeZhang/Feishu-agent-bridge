@@ -34,7 +34,7 @@ import threading
 import time
 import unicodedata
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 
@@ -80,6 +80,7 @@ class Limits:
     keep_seconds: float = 7 * 86400  # attachment and leftover outbox directories
     download_timeout: float = 300.0
     upload_timeout: float = 300.0
+    lookup_timeout: float = 30.0  # reading a quoted message
 
 
 @dataclass(frozen=True)
@@ -107,6 +108,7 @@ class Downloaded:
     path: Path | None = None  # None when the download failed or was skipped
     size: int = 0
     error: str = ""
+    quoted: bool = False  # from the message the request quotes (no placeholder in the request text)
 
 
 @dataclass
@@ -389,17 +391,57 @@ class AttachmentStore:
 
     # -- inbound
 
-    def receive(self, topic: str, message_id: str, text: str, attachments: Sequence[Attachment]) -> str:
-        """Download a message's attachments and return the request text naming their local paths.
+    def receive(
+        self,
+        topic: str,
+        message_id: str,
+        text: str,
+        attachments: Sequence[Attachment],
+        *,
+        quoted_id: str = "",
+        quoted: Sequence[Attachment] = (),
+    ) -> str:
+        """Download a message's attachments (and `quoted`, those of the message `quoted_id` it quotes) and return
+        the request text naming their local paths.
 
         Raises ValueError (replied to the sender as is) when the message has no text and nothing arrived.
         """
         self.cleanup()
         downloads = self.download(topic, message_id, attachments)
+        if quoted:
+            # Under the quoted message's id, so has_received() spots them when it is quoted again in this topic.
+            offset = len(downloads)
+            extra = self.download(topic, quoted_id, quoted)
+            downloads += [replace(item, index=offset + item.index, quoted=True) for item in extra]
         if not text.strip() and not any(item.path is not None for item in downloads):
             reasons = "；".join(f"附件{item.index} {escape_markdown(item.error)}" for item in downloads)
             raise ValueError(f"附件没有下载成功：{reasons}")
         return inbound_prompt(text, downloads)
+
+    def has_received(self, topic: str, message_id: str) -> bool:
+        """Whether this topic already downloaded the message's attachments (they are kept `keep_seconds`)."""
+        return (self.topic_dir(topic) / safe_segment(message_id)).is_dir()
+
+    def quoted_attachments(self, chat_id: str, message_id: str) -> tuple[Attachment, ...]:
+        """The images and files of a message a request quotes; () when it has none or cannot be read.
+
+        Only a message of the same chat counts. `im +messages-mget` renders `content` like the receive event
+        (checked with lark-cli 1.0.101), so the same markers apply.
+        """
+        args = ["im", "+messages-mget", "--message-ids", message_id, "--as", self.identity, "--format", "json"]
+        try:
+            run = partial(self.run, cwd=self._make_dir(self.root))
+            data = _call(self.cli, args, run=run, timeout=self.limits.lookup_timeout)
+        except (LarkError, OSError, subprocess.SubprocessError) as exc:
+            LOGGER.warning("could not read quoted message %s: %s", message_id, exc)
+            return ()
+        for item in data.get("messages") or []:
+            if not isinstance(item, dict) or item.get("message_id") != message_id:
+                continue
+            if item.get("chat_id") != chat_id or item.get("deleted"):
+                return ()
+            return parse_content(str(item.get("msg_type") or ""), str(item.get("content") or ""))[1]
+        return ()
 
     def download(self, topic: str, message_id: str, attachments: Iterable[Attachment]) -> list[Downloaded]:
         """Download a message's attachments; failures are reported per attachment, never raised."""
@@ -640,7 +682,7 @@ def inbound_prompt(text: str, downloads: Sequence[Downloaded]) -> str:
         return text
     lines = []
     for item in downloads:
-        label = item.attachment.label
+        label = ("引用消息里的" if item.quoted else "") + item.attachment.label
         if item.attachment.name:
             label += f" {item.attachment.name}"
         where = str(item.path) if item.path is not None else item.error

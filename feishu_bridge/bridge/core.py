@@ -45,6 +45,7 @@ class Incoming:
     owner: bool
     # Images/files the message carries; their markers in `text` became [附件N] placeholders.
     attachments: tuple[Attachment, ...] = ()
+    reply_to: str = ""  # the message this one replies to (quotes), whose files the agent also gets
 
 
 @dataclass

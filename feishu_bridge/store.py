@@ -185,6 +185,11 @@ class Store:
                     sender_id TEXT NOT NULL,
                     updated_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS session_aliases (
+                    alias_key TEXT PRIMARY KEY,
+                    session_key TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
                 """
             )
             self._add_missing_columns("sessions", ("profile", "agent", "model_override"))
@@ -408,6 +413,20 @@ class Store:
     def drop_dashboard_row(self, table_id: str, row_key: str) -> None:
         with self.lock, self.db:
             self.db.execute("DELETE FROM dashboard_rows WHERE table_id = ? AND row_key = ?", (table_id, row_key))
+
+    def alias_session(self, alias_key: str, session_key: str) -> None:
+        """Messages keyed `alias_key` (a thread opened under a reply) belong to the conversation `session_key`."""
+        with self.lock, self.db:
+            self.db.execute(
+                "INSERT OR IGNORE INTO session_aliases(alias_key, session_key, created_at) VALUES (?, ?, ?)",
+                (alias_key, session_key, time.time()),
+            )
+
+    def session_alias(self, alias_key: str) -> str | None:
+        with self.lock:
+            query = "SELECT session_key FROM session_aliases WHERE alias_key = ?"
+            row = self.db.execute(query, (alias_key,)).fetchone()
+        return str(row[0]) if row is not None else None
 
     def remember_direct_chat(self, chat_id: str, sender_id: str) -> None:
         """An owner's private chat with the bot, so clicks, resumes and syncs there (no chat type) find it."""

@@ -64,6 +64,9 @@ class Bridge(Routing, ControlCommands, TopicCommands, AgentRuns, Resumption, App
         if not self.store.claim_message(claim_id):
             LOGGER.info("ignoring duplicate message: %s", claim_id)
             return
+        if message_id != incoming.root_id:
+            # The answer opens a thread under this message; replies there must reach this conversation.
+            self.store.alias_session(f"{incoming.chat_id}:{message_id}", incoming.key)
         self._seen(incoming)
         working_reaction = ""
         heartbeat_stop = threading.Event()
