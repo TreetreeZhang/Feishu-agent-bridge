@@ -30,9 +30,15 @@ class Profiles(BridgeCore):
         except ValueError:
             return AgentProfile(agent, agent)
 
-    def profile_for(self, session: Session | None) -> AgentProfile:
-        """The session's profile; unknown names (removed from config) degrade to the agent's built-in."""
-        name = session.profile if session is not None else self.config.default_profile
+    def profile_for(self, session: Session | None, binding: FolderBinding | None = None) -> AgentProfile:
+        """The session's profile, else the chat's (`binding.profile`), else the default profile.
+
+        Unknown names (removed from config) degrade to the agent's built-in.
+        """
+        if session is not None:
+            name = session.profile
+        else:
+            name = (binding.profile if binding is not None else "") or self.config.default_profile
         try:
             return self.find_profile(name)
         except ValueError:
@@ -50,8 +56,8 @@ class Profiles(BridgeCore):
         default = self.profile_for(None)
         return default if default.agent == agent else self._builtin_profile(agent)
 
-    def describe_profiles(self, session: Session | None) -> str:
-        current = self.profile_for(session).name
+    def describe_profiles(self, session: Session | None, binding: FolderBinding | None = None) -> str:
+        current = self.profile_for(session, binding).name
         items = []
         for profile in self.all_profiles():
             details = [profile.agent]

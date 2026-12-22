@@ -54,7 +54,7 @@ class AgentRuns(BridgeCore):
         original's, so /retry still replays the original request.
         """
         key = incoming.key
-        profile = self.profile_for(session)
+        profile = self.profile_for(session, incoming.binding)
         agent = self._agent_for(session, profile)
         runner = self.runner_for(agent)
         access = self.access_for(incoming, agent)

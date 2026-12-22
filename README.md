@@ -203,6 +203,7 @@ feishu-bridge dashboard          # 以 lark-cli 用户的身份建多维表格�
 | `owners` | `lark-cli` 登录用户 | 主人 open_id 列表（旧名 `write_senders` 仍可用） |
 | `folders[].allowed_senders` | 空（群里所有人） | 只允许这些 open_id 使用该群的机器人 |
 | `folders[].writers` | 空 | 在这个群里可以改代码、跑命令的非主人 open_id（自动算进 `allowed_senders`）；开了审批时由主人批准 |
+| `folders[].profile` | 空（用 `default_profile`） | 这个群新话题使用的 agent/profile，比如让某个群默认用 Codex；已开始的话题不变，主人仍可 `/use` 切换 |
 | `folders[].approvals` / `approvals` | `false` | 主人的 Claude 任务执行操作前先审批 |
 | `folders[].member_docs` | `false` | 其他成员的（只读）Claude 任务可以读飞书文档、改自己是所有者的 docx；改主人的文档要主人 `/ok`，别人的文档一律拒绝。都以机器人身份调用，成员要先把自己的文档分享给机器人（可编辑） |
 | `default_profile` | 已安装的第一个：claude → codex → cursor | 新话题使用的 agent/profile |

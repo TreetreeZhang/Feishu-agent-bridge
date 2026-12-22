@@ -61,7 +61,7 @@ KNOWN_KEYS = frozenset(
         "auto_bind",
     }
 )
-FOLDER_KEYS = frozenset({"path", "chat_id", "allowed_senders", "approvals", "member_docs", "writers"})
+FOLDER_KEYS = frozenset({"path", "chat_id", "allowed_senders", "approvals", "member_docs", "profile", "writers"})
 DIRECT_KEYS = frozenset({"path"})
 DASHBOARD_KEYS = frozenset({"base_token", "topics_table", "runs_table", "url"})
 AUTO_BIND_KEYS = frozenset({"root", "folder"})
@@ -79,6 +79,7 @@ class FolderBinding:
     member_docs: bool = False
     # Non-owners whose runs in this chat may write, like an owner's; owner-only commands stay owner-only.
     writers: frozenset[str] = frozenset()
+    profile: str = ""  # profile of this chat's new topics; empty: BridgeConfig.default_profile
 
 
 @dataclass(frozen=True)
@@ -233,6 +234,7 @@ def _parse_bindings(raw: dict) -> tuple[FolderBinding, ...]:
     folders = raw.get("folders")
     if not isinstance(folders, list) or not folders:
         raise ValueError('配置至少需要一个文件夹：{"folders": [{"path": "~/repo", "chat_id": "oc_xxx"}]}')
+    profile_names = {profile.name for profile in _parse_profiles(raw)}
     bindings: list[FolderBinding] = []
     for index, item in enumerate(folders):
         where = f"folders[{index}]"
@@ -248,6 +250,12 @@ def _parse_bindings(raw: dict) -> tuple[FolderBinding, ...]:
             raise ValueError(f"{where} 缺少 chat_id（{folder_path}）；可用 feishu-bridge add 自动建群")
         allowed = _id_list(item.get("allowed_senders"), f"{where}.allowed_senders")
         writers = _id_list(item.get("writers"), f"{where}.writers")
+        profile = item.get("profile")
+        if profile is not None and not isinstance(profile, str):
+            raise ValueError(f"{where}.profile 必须是 profile 名称")
+        profile = (profile or "").strip()
+        if profile and profile not in profile_names:
+            raise ValueError(f"{where}.profile 未定义：{profile}")
         bindings.append(
             FolderBinding(
                 path=folder_path,
@@ -256,6 +264,7 @@ def _parse_bindings(raw: dict) -> tuple[FolderBinding, ...]:
                 approvals=_optional_bool(item.get("approvals"), f"{where}.approvals"),
                 member_docs=bool(_optional_bool(item.get("member_docs"), f"{where}.member_docs")),
                 writers=writers,
+                profile=profile,
             )
         )
     seen: set[str] = set()

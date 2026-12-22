@@ -851,6 +851,31 @@ class BridgeTests(unittest.TestCase):
         bridge.approvals = FakeBroker()
         self.assertEqual(bridge.access_for(writer, "claude"), "ask")  # an owner approves, as for owners
 
+    def test_folder_profile_starts_its_chats_topics(self) -> None:
+        other = self.folder / "other"
+        other.mkdir()
+        config = make_config(
+            self.folder,
+            profiles=(*BUILTINS, AgentProfile("astra", agent="codex", model="gpt-astra")),
+            default_profile="claude",
+            bindings=(
+                FolderBinding(self.folder, "oc_chat", frozenset(), profile="astra"),
+                FolderBinding(other, "oc_other", frozenset()),
+            ),
+        )
+        bridge, runners, lark = make_bridge(config)
+        bridge.handle_event(message("om_root", "开始"))
+        bridge.handle_event(message("om_reply", "继续", root_id="om_root"))
+        requests = runners["codex"].requests
+        self.assertEqual([request.model for request in requests], ["gpt-astra", "gpt-astra"])
+        self.assertEqual([request.thread_id for request in requests], ["", "codex-thread-1"])
+        self.assertEqual(bridge.store.get_session("oc_chat:om_root").profile, "astra")
+        bridge.handle_event(message("om_status", "/status", root_id="om_new"))
+        self.assertIn("astra", lark.replies[-1][1])
+        bridge.handle_event(message("om_other", "开始", chat_id="oc_other"))
+        self.assertEqual(len(runners["claude"].requests), 1)  # other chats keep the default profile
+        self.assertEqual(len(runners["codex"].requests), 2)
+
     def test_profile_selects_agent_and_model(self) -> None:
         config = make_config(
             self.folder,

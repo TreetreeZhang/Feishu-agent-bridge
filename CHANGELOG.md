@@ -30,6 +30,10 @@
   that chat, and without owner commands (switching agent or model, `/new`, `/sessions`, `/follow`, approving).
   Writers are admitted even when `allowed_senders` lists others; the list reloads without a restart like the rest of
   `folders`.
+- `folders[].profile`: the profile new topics in that folder's chat start with, instead of `default_profile`, so one
+  group can default to Codex while the rest stay on Claude. Started topics keep theirs and owners can still `/use`;
+  `/status` and `/use` show it, and an undefined name is a config error. Reloads without a restart like the rest of
+  `folders`.
 - Member documents: with `"member_docs": true` on a folder, other members' (read-only) Claude runs there also get two
   Feishu document tools, served by a local MCP server the bridge configures (`feishu_bridge.mcp_docs`): `read_doc`
   reads a document as the bot, and `update_doc` edits a docx as the bot only after checking its owner. The

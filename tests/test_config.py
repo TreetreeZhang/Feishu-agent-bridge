@@ -97,6 +97,17 @@ class MinimalConfigTests(ConfigCase):
         with self.assertRaises(ValueError):
             self.load({"folders": [{"path": str(self.folder), "chat_id": "oc_a", "member_docs": "yes"}]})
 
+    def test_folder_profile(self) -> None:
+        folder = {"path": str(self.folder), "chat_id": "oc_a", "profile": "astra"}
+        config = self.load({"agent_profiles": {"astra": {"agent": "codex", "model": "m"}}, "folders": [folder]})
+        self.assertEqual(config.bindings[0].profile, "astra")
+        self.assertEqual(self.load({"folders": [{**folder, "profile": "claude"}]}).bindings[0].profile, "claude")
+        self.assertEqual(self.load(self.minimal()).bindings[0].profile, "")
+        with self.assertRaisesRegex(ValueError, "profile 未定义"):
+            self.load({"folders": [folder]})
+        with self.assertRaises(ValueError):
+            self.load({"folders": [{**folder, "profile": 1}]})
+
     def test_folder_writers_are_admitted(self) -> None:
         other = self.folder / "other"
         other.mkdir()

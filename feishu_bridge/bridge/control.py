@@ -158,7 +158,7 @@ class ControlCommands(BridgeCore):
 
     def status_text(self, incoming: Incoming) -> str:
         session = self.store.get_session(incoming.key)
-        profile = self.profile_for(session)
+        profile = self.profile_for(session, incoming.binding)
         agent = self._agent_for(session, profile)
         model = (session.model_override if session is not None else "") or profile.model or "默认模型"
         thread_id = session.thread_id if session is not None else ""

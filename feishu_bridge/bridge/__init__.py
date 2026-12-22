@@ -114,7 +114,7 @@ class Bridge(
         elif name in MODEL_COMMANDS:
             text = self._model(incoming, session, argument)
         elif name in PROFILE_LIST_COMMANDS:
-            text = self.describe_profiles(session)
+            text = self.describe_profiles(session, incoming.binding)
         elif name == "/bind":
             text = self._bind(incoming, session, argument)
         elif name == "/sync":

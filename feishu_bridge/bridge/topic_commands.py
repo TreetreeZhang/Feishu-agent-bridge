@@ -24,7 +24,7 @@ class TopicCommands(BridgeCore):
     def _use(self, incoming: Incoming, session: Session | None, argument: str) -> str:
         """/use on a topic that has not started an agent session yet (started ones migrate)."""
         if not argument:
-            return self.describe_profiles(session)
+            return self.describe_profiles(session, incoming.binding)
         if not incoming.owner:
             raise PermissionError("只有 owner 可以切换 profile")
         target = self.find_profile(argument)
@@ -34,7 +34,7 @@ class TopicCommands(BridgeCore):
         return f"已切换到 {title}。下一条消息将用它开始新 session。"
 
     def _model(self, incoming: Incoming, session: Session | None, argument: str) -> str:
-        profile = self.profile_for(session)
+        profile = self.profile_for(session, incoming.binding)
         current = (session.model_override if session is not None else "") or profile.model or "默认模型"
         if not argument:
             return (
@@ -59,7 +59,7 @@ class TopicCommands(BridgeCore):
         if not incoming.owner:
             raise PermissionError("只有 owner 可以切换 profile")
         target = self.find_profile(target_name)
-        current = self.profile_for(session)
+        current = self.profile_for(session, incoming.binding)
         if target.name == current.name:
             raise ValueError(f"当前话题已经使用 profile：{escape_markdown(target.name)}")
         link = self.store.get_sync_link(incoming.key)
