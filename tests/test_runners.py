@@ -16,6 +16,7 @@ from feishu_bridge.runners.base import (
     AgentError,
     AgentTimeout,
     ApprovalChannel,
+    DocAccess,
     RunHooks,
     RunRequest,
     RunState,
@@ -25,6 +26,7 @@ from feishu_bridge.runners.base import (
     one_line,
     relative_path,
     run_streaming,
+    step_label,
 )
 from feishu_bridge.runners.claude import READONLY_ARGS, ClaudeEventParser, SubprocessClaude, claude_step
 from feishu_bridge.runners.codex import CodexEventParser, SubprocessCodex
@@ -542,6 +544,35 @@ class ClaudeRunnerTests(unittest.TestCase):
         self.assertNotIn("bypassPermissions", command)
         self.assertEqual(command[-2:], ["--", "--help me"])
         self.assertEqual(tuple(command[5:-2]), READONLY_ARGS)
+
+    def test_readonly_command_with_document_tools(self) -> None:
+        docs = DocAccess("ou_member", ("ou_owner",), "lark-cli")
+        command = SubprocessClaude("claude", None).command(
+            request(prompt="改我的文档", docs=docs, approval=ApprovalChannel("/tmp/a.sock", "tok"))
+        )
+        self.assertIn("--restricted", command)
+        self.assertEqual(option(command, "--permission-mode"), "dontAsk")
+        self.assertEqual(option(command, "--tools"), "Read,Grep,Glob,WebFetch,WebSearch")
+        self.assertEqual(
+            option(command, "--allowedTools"),
+            "WebFetch,WebSearch,mcp__feishu_docs__read_doc,mcp__feishu_docs__update_doc",
+        )
+        self.assertEqual(option(command, "--disallowedTools"), "Bash,Edit,Write,MultiEdit,NotebookEdit")
+        self.assertIn("--strict-mcp-config", command)
+        self.assertNotIn("--permission-prompt-tool", command)  # the approval channel only serves the doc tools
+        servers = json.loads(option(command, "--mcp-config"))["mcpServers"]
+        self.assertEqual(list(servers), ["feishu_docs"])
+        self.assertEqual(command[-2:], ["--", "改我的文档"])
+        # Without docs the read-only arguments are unchanged.
+        plain = SubprocessClaude("claude", None).command(request(approval=ApprovalChannel("/tmp/a.sock", "tok")))
+        self.assertEqual(tuple(plain[5:-2]), READONLY_ARGS)
+
+    def test_document_tool_steps(self) -> None:
+        folder = Path("/repo")
+        read = claude_step("mcp__feishu_docs__read_doc", {"doc": "https://x/docx/abc"}, folder)
+        self.assertEqual(read, step_label("读取文档", "https://x/docx/abc"))
+        update = claude_step("mcp__feishu_docs__update_doc", {"doc": "https://x/docx/abc"}, folder)
+        self.assertEqual(update, step_label("修改文档", "https://x/docx/abc"))
 
     def test_write_command_with_resume_and_model(self) -> None:
         command = SubprocessClaude("claude", None).command(

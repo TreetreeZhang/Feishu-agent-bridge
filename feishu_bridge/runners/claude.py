@@ -11,6 +11,9 @@ from typing import Any
 from feishu_bridge.runners.base import (
     APPROVAL_MCP_SERVER,
     APPROVAL_TOOL,
+    DOCS_MCP_SERVER,
+    DOCS_READ_TOOL,
+    DOCS_UPDATE_TOOL,
     AgentCancelled,
     AgentError,
     AgentResult,
@@ -41,20 +44,32 @@ LOGGER = logging.getLogger(__name__)
 #   user/project/local settings files (hooks, allow rules, env, model).
 READONLY_TOOLS = ("Read", "Grep", "Glob", "WebFetch", "WebSearch")
 READONLY_DENIED_TOOLS = ("Bash", "Edit", "Write", "MultiEdit", "NotebookEdit")
-READONLY_ARGS = (
-    "--restricted",
-    "--permission-mode",
-    "dontAsk",
-    "--tools",
-    ",".join(READONLY_TOOLS),
-    "--allowedTools",
-    "WebFetch,WebSearch",
-    "--disallowedTools",
-    ",".join(READONLY_DENIED_TOOLS),
-    "--strict-mcp-config",
-)
+
+
+def readonly_args(allowed: tuple[str, ...] = (), mcp_config: str = "") -> list[str]:
+    """Read-only arguments; `allowed` pre-approves extra (MCP) tools served by `mcp_config`."""
+    args = [
+        "--restricted",
+        "--permission-mode",
+        "dontAsk",
+        "--tools",
+        ",".join(READONLY_TOOLS),
+        "--allowedTools",
+        ",".join(("WebFetch", "WebSearch", *allowed)),
+        "--disallowedTools",
+        ",".join(READONLY_DENIED_TOOLS),
+        "--strict-mcp-config",
+    ]
+    if mcp_config:
+        args.extend(["--mcp-config", mcp_config])
+    return args
+
+
+READONLY_ARGS = tuple(readonly_args())
 WRITE_ARGS = ("--permission-mode", "bypassPermissions")
 APPROVAL_PROMPT_TOOL = f"mcp__{APPROVAL_MCP_SERVER}__{APPROVAL_TOOL}"
+DOCS_READ_STEP = f"mcp__{DOCS_MCP_SERVER}__{DOCS_READ_TOOL}"
+DOCS_UPDATE_STEP = f"mcp__{DOCS_MCP_SERVER}__{DOCS_UPDATE_TOOL}"
 
 # HTTP statuses / API error types reported in the result event that are worth one retry.
 _TRANSIENT_STATUS = {429, 500, 502, 503, 504, 529}
@@ -86,7 +101,11 @@ class SubprocessClaude:
     def permission_args(self, request: RunRequest) -> list[str]:
         check_access(request.access)
         if request.access == "readonly":
-            return list(READONLY_ARGS)
+            if request.docs is None:
+                return list(READONLY_ARGS)
+            from feishu_bridge.mcp_docs import claude_docs_args
+
+            return claude_docs_args(request.docs, request.approval, readonly_args)
         if request.access == "write":
             return list(WRITE_ARGS)
         if request.approval is None:
@@ -245,6 +264,10 @@ def claude_step(name: str, tool_input: Any, folder: Path) -> str:
         return step_label("子任务", args.get("description") or "")
     if name == "TodoWrite":
         return "更新待办"
+    if name == DOCS_READ_STEP:
+        return step_label("读取文档", args.get("doc") or "")
+    if name == DOCS_UPDATE_STEP:
+        return step_label("修改文档", args.get("doc") or "")
     if name == APPROVAL_PROMPT_TOOL:
         return ""  # internal permission gate (access="ask"), not a step the user asked for
     if name.startswith("mcp__"):

@@ -183,17 +183,26 @@ class PermissionServer:
         elif method == "ping":
             self._result(request_id, {})
         elif method == "tools/list":
-            self._result(request_id, {"tools": [self._tool_definition()]})
+            self._result(request_id, {"tools": self.tool_definitions()})
         elif method == "tools/call":
-            if params.get("name") != self.tool_name:
-                self._error(request_id, -32602, f"Unknown tool: {params.get('name')}")
+            name = params.get("name")
+            if name not in {tool["name"] for tool in self.tool_definitions()}:
+                self._error(request_id, -32602, f"Unknown tool: {name}")
                 return
             arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
-            worker = threading.Thread(target=self._call, args=(request_id, arguments), daemon=True)
+            worker = threading.Thread(target=self.call_tool, args=(request_id, name, arguments), daemon=True)
             self._workers = [w for w in self._workers if w.is_alive()] + [worker]
             worker.start()
         else:
             self._error(request_id, -32601, f"Method not found: {method}")
+
+    def tool_definitions(self) -> list[dict[str, Any]]:
+        """The tools this server offers (subclasses offer others)."""
+        return [self._tool_definition()]
+
+    def call_tool(self, request_id: Any, name: str, arguments: dict[str, Any]) -> None:
+        """Answer one tools/call on a worker thread; `name` is one of tool_definitions()."""
+        self._call(request_id, arguments)
 
     def _tool_definition(self) -> dict[str, Any]:
         return {

@@ -23,7 +23,12 @@ class ApprovalRelay(BridgeCore):
 
         def on_request(request: ApprovalRequest) -> None:  # runs on a broker thread
             label = code_span(request.summary or request.tool_name)
-            text = f"{mention(incoming.sender_id)} 🔐 需要批准：{label}\n\n@我 `/ok` 允许，`/no` 拒绝"
+            if incoming.owner:
+                who = mention(incoming.sender_id)
+            else:  # a member's run asking to edit an owner's document: only owners can answer
+                owners = " ".join(mention(owner) for owner in sorted(self.config.write_senders))
+                who = f"{owners} {mention(incoming.sender_id)} 的任务"
+            text = f"{who} 🔐 需要批准：{label}\n\n@我 `/ok` 允许，`/no` 拒绝"
             key = f"approval-{incoming.message_id}-{nonce}-{request.id}"
             try:  # a card with 允许/拒绝 while button clicks can reach the bridge (buttons.py)
                 self._post_approval(incoming, task, request, text, key)

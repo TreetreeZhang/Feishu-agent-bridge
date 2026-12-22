@@ -15,6 +15,7 @@ from feishu_bridge.runners.base import (
     AgentCancelled,
     AgentResult,
     ApprovalChannel,
+    DocAccess,
     RunHooks,
     RunRequest,
     TransientAgentError,
@@ -704,6 +705,46 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(len(keys), 2)
         self.assertRegex(keys[0], r"^approval-om_root-[0-9a-f]{8}-\d+$")
         self.assertNotEqual(keys[0].split("-")[2], keys[1].split("-")[2])  # per-run nonce
+
+    def test_member_docs_give_members_document_tools(self) -> None:
+        broker = FakeBroker()
+        decisions = []
+
+        def edits_owner_doc(request, hooks):
+            decisions.append(broker.ask(request.approval, "修改主人的文档《计划》（append）"))
+
+        runner = FakeRunner("claude", [edits_owner_doc])
+        docs_folder = (FolderBinding(self.folder, "oc_chat", frozenset(), member_docs=True),)
+        config = make_config(self.folder, default_profile="claude", bindings=docs_folder)
+        bridge, _, lark = make_bridge(config, make_runners(claude=runner), approvals=broker)
+
+        worker = run_in_thread(bridge.handle_event, message("om_member", "在计划文档末尾加一段", sender_id="ou_other"))
+        ask = lark.wait_for_reply("需要批准")
+        member = runner.requests[0]
+        self.assertEqual((member.access, member.docs), ("readonly", DocAccess("ou_other", ("ou_user",), "lark-cli")))
+        self.assertIsNotNone(member.approval)
+        self.assertIn("feishu_docs", member.prompt)
+        self.assertEqual(
+            ask,
+            f"{OWNER_MENTION} {mention('ou_other')} 的任务 🔐 需要批准：`修改主人的文档《计划》（append）`"
+            "\n\n@我 `/ok` 允许，`/no` 拒绝",
+        )
+        bridge.handle_event(message("om_ok_member", "/ok", root_id="om_member", sender_id="ou_other"))
+        self.assertIn("只有 owner", lark.replies[-1][1])  # a member cannot approve their own request
+        bridge.handle_event(message("om_ok", "/ok", root_id="om_member"))
+        worker.join(3)
+        self.assertEqual(decisions, [(True, "")])
+
+        bridge.handle_event(message("om_owner", "整理一下", sender_id="ou_user"))
+        owner = runner.requests[-1]
+        self.assertEqual((owner.access, owner.docs), ("write", None))
+
+    def test_members_get_no_document_tools_without_member_docs(self) -> None:
+        bridge, runners, _ = make_bridge(make_config(self.folder, default_profile="claude"), approvals=FakeBroker())
+        bridge.handle_event(message("om_member", "读一下文档", sender_id="ou_other"))
+        request = runners["claude"].requests[0]
+        self.assertEqual((request.access, request.docs, request.approval), ("readonly", None, None))
+        self.assertNotIn("feishu_docs", request.prompt)
 
     def test_expired_approval_clears_status_on_next_step(self) -> None:
         broker = FakeBroker()

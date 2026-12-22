@@ -28,6 +28,7 @@ def build_prompt(
     access: str,
     origin: str = "",
     outbox: Path | None = None,
+    docs: bool = False,
 ) -> str:
     """The prompt for one topic message: working-directory and permission preamble, then the user's text.
 
@@ -39,6 +40,11 @@ def build_prompt(
         permission = "你可以按请求修改工作目录并运行验证；需要权限的操作会先请飞书话题里的 owner 批准。"
     else:
         permission = "你可以按请求修改工作目录并运行验证。"
+    if docs:
+        permission += (
+            "你可以用 feishu_docs 工具读取飞书文档（read_doc），并修改请求人自己是所有者的文档（update_doc）；"
+            "主人的文档要主人在话题里批准后才能改，其他人的文档不能改。不要尝试用其他方式修改文档。"
+        )
     if outbox is not None:
         permission += outbox_prompt(outbox)
     # A private chat runs in a scratch folder rather than a project, so say so.

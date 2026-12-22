@@ -166,9 +166,12 @@ class BridgeCore:
             if chat_id not in after:
                 LOGGER.info("config reloaded: removed %s -> %s", binding.path, chat_id)
         if self.approvals is None and any(
-            self.config.approvals if binding.approvals is None else binding.approvals for binding in bindings
+            binding.member_docs or (self.config.approvals if binding.approvals is None else binding.approvals)
+            for binding in bindings
         ):
-            LOGGER.warning("approvals are on for a folder but the approval service did not start; restart the bridge")
+            LOGGER.warning(
+                "approvals or member_docs need the approval service, which did not start; restart the bridge"
+            )
 
     def binding_for(self, chat_id: str) -> FolderBinding | None:
         """The folder of a bound group, or of an owner's private chat the bridge has answered before."""

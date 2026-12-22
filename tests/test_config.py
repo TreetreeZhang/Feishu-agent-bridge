@@ -90,6 +90,13 @@ class MinimalConfigTests(ConfigCase):
         self.assertFalse(config.bindings[0].approvals)
         self.assertEqual(config.bindings[0].allowed_senders, frozenset({"ou_x"}))
 
+    def test_member_docs_per_folder(self) -> None:
+        config = self.load({"folders": [{"path": str(self.folder), "chat_id": "oc_a", "member_docs": True}]})
+        self.assertTrue(config.bindings[0].member_docs)
+        self.assertFalse(self.load(self.minimal()).bindings[0].member_docs)
+        with self.assertRaises(ValueError):
+            self.load({"folders": [{"path": str(self.folder), "chat_id": "oc_a", "member_docs": "yes"}]})
+
     def test_folder_writers_are_admitted(self) -> None:
         other = self.folder / "other"
         other.mkdir()

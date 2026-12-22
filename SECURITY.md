@@ -45,6 +45,18 @@ share agent context; do not mix mutually untrusted users in one topic.
   and user/project settings files, and deny Bash and editing tools explicitly. This
   is enforced by the CLI's permission system, not by an OS sandbox: anything inside
   the folder can be read and posted to the topic by any admitted user.
+- With `folders[].member_docs`, those read-only Claude runs also get a local MCP server
+  (`feishu_bridge.mcp_docs`) with two Feishu document tools, configured by the bridge
+  with the sender's open_id (the agent cannot change it). Both call lark-cli as the
+  bot, never as the logged-in user. `read_doc` reads anything the bot can read
+  (documents shared with the bot or with the whole tenant), so members can read an
+  owner's documents that the bot can see. `update_doc` resolves the target to a
+  docx and its owner first: the sender's own document is edited; a bridge owner's
+  document only after an owner approves it in the topic through the approval
+  broker (denied when the broker is not running); anything else, including
+  documents owned by the bot or by other members, is refused. Arguments are passed
+  as single `--flag=value` items, edits are never retried, and any lookup failure
+  refuses the edit.
 - Codex and Cursor read-only runs rely on their bubblewrap sandbox. With
   `disable_agent_sandbox` true (or `auto` on a host where bwrap cannot create a
   network namespace), read-only requests to these agents are refused; the bridge

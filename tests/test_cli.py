@@ -575,3 +575,18 @@ class RunTests(CliCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ApprovalsWantedTests(unittest.TestCase):
+    def test_member_docs_start_the_approval_broker(self) -> None:
+        from types import SimpleNamespace
+
+        from feishu_bridge.cli import approvals_wanted
+        from feishu_bridge.config import FolderBinding
+
+        folder = Path("/repo")
+        plain = FolderBinding(folder, "oc_a", frozenset())
+        self.assertFalse(approvals_wanted(SimpleNamespace(approvals=False, bindings=(plain,))))
+        docs = FolderBinding(folder, "oc_b", frozenset(), member_docs=True)
+        self.assertTrue(approvals_wanted(SimpleNamespace(approvals=False, bindings=(plain, docs))))
+        self.assertTrue(approvals_wanted(SimpleNamespace(approvals=True, bindings=(plain,))))

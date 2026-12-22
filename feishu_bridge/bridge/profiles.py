@@ -5,6 +5,7 @@ from __future__ import annotations
 from feishu_bridge.bridge.core import BridgeCore, Incoming
 from feishu_bridge.config import AgentProfile, FolderBinding
 from feishu_bridge.lark import code_span, escape_markdown
+from feishu_bridge.runners.base import DocAccess
 from feishu_bridge.store import Session
 
 
@@ -89,6 +90,16 @@ class Profiles(BridgeCore):
             # Fail closed: without a broker nobody could approve, so never fall back to unattended write.
             return "ask" if self.approvals is not None else "readonly"
         return "write"
+
+    def _doc_access(self, incoming: Incoming, agent: str, access: str) -> DocAccess | None:
+        """Feishu document tools for a non-owner's read-only Claude run in a `member_docs` folder."""
+        if incoming.owner or access != "readonly" or agent != "claude" or not incoming.binding.member_docs:
+            return None
+        return DocAccess(
+            requester=incoming.sender_id,
+            owners=tuple(sorted(self.config.write_senders)),
+            lark_cli=self.config.lark_cli,
+        )
 
     def _readonly_unavailable(self, access: str, agent: str) -> bool:
         # Claude enforces readonly with tool restrictions; Codex/Cursor need the OS sandbox.

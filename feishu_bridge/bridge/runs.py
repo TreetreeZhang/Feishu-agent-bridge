@@ -112,8 +112,12 @@ class AgentRuns(BridgeCore):
                 save(thread_id)
                 self.store.set_run_thread(run_id, thread_id)
 
+        docs = self._doc_access(incoming, agent, access)
+
         def body(task: RunningTask) -> AgentResult:
-            channel = self._open_approvals(incoming, task) if access == "ask" else None
+            # Document tools use the broker for an owner's approval of edits to an owner's document.
+            wants_channel = access == "ask" or (docs is not None and self.approvals is not None)
+            channel = self._open_approvals(incoming, task) if wants_channel else None
             hooks = self._hooks(task, on_session)
             # Runs that may write get an outbox whose files are sent to the topic after the answer.
             outbox = self.attachments.open_outbox(run_id) if access != "readonly" else None
@@ -130,6 +134,7 @@ class AgentRuns(BridgeCore):
                         access=access,
                         origin=incoming.message_id if syncing else "",
                         outbox=outbox,
+                        docs=docs is not None,
                     ),
                     thread_id=thread_id,
                     access=access,
@@ -138,6 +143,7 @@ class AgentRuns(BridgeCore):
                     approval=channel,
                     cancel=task.cancel,
                     extra_dirs=extra_dirs,
+                    docs=docs,
                 )
 
             try:

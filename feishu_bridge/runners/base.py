@@ -36,6 +36,12 @@ APPROVAL_MCP_SERVER = "feishu_bridge"
 APPROVAL_TOOL = "approve"
 APPROVAL_MODULE = "feishu_bridge.mcp_permission"
 
+# Contract between the Claude runner and feishu_bridge.mcp_docs.
+DOCS_MCP_SERVER = "feishu_docs"
+DOCS_READ_TOOL = "read_doc"
+DOCS_UPDATE_TOOL = "update_doc"
+DOCS_MODULE = "feishu_bridge.mcp_docs"
+
 
 @dataclass(frozen=True)
 class ApprovalChannel:
@@ -46,6 +52,19 @@ class ApprovalChannel:
 
 
 @dataclass(frozen=True)
+class DocAccess:
+    """Feishu document tools for a non-owner's read-only Claude run (served by feishu_bridge.mcp_docs).
+
+    Everything goes through lark-cli as the bot. `requester` may edit the documents they own; a document
+    owned by one of `owners` needs an owner's approval through RunRequest.approval; nothing else is writable.
+    """
+
+    requester: str
+    owners: tuple[str, ...]
+    lark_cli: str
+
+
+@dataclass(frozen=True)
 class RunRequest:
     folder: Path
     prompt: str
@@ -53,12 +72,14 @@ class RunRequest:
     access: str = "readonly"  # one of ACCESS_LEVELS
     model: str = ""
     model_provider: str = ""  # codex only
-    approval: ApprovalChannel | None = None  # required when access == "ask" for claude
+    # Required when access == "ask" for claude; with `docs`, how owners approve edits of their documents.
+    approval: ApprovalChannel | None = None
     cancel: threading.Event | None = None  # per-run stop signal (/stop); raises AgentCancelled
     # Directories outside `folder` the agent may use this run (inbound attachments, the outbox): Claude and
     # Cursor get --add-dir (Claude's --restricted readonly confines file tools to them plus the folder);
     # Codex gets --add-dir only under workspace-write, since its sandboxes already read the whole disk.
     extra_dirs: tuple[Path, ...] = ()
+    docs: DocAccess | None = None  # readonly Claude runs only: add the Feishu document tools
 
 
 @dataclass(frozen=True)

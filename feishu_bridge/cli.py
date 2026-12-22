@@ -117,7 +117,11 @@ def finalize_config(config: BridgeConfig, env: Env) -> BridgeConfig:
 
 
 def approvals_wanted(config: BridgeConfig) -> bool:
-    return any(config.approvals if binding.approvals is None else binding.approvals for binding in config.bindings)
+    """Some folder uses approvals, or lets members edit documents (an owner's document needs an owner's /ok)."""
+    return any(
+        binding.member_docs or (config.approvals if binding.approvals is None else binding.approvals)
+        for binding in config.bindings
+    )
 
 
 def approval_socket_path(config: BridgeConfig) -> Path:
@@ -526,7 +530,14 @@ def command_check(args: argparse.Namespace, env: Env) -> int:
             checks.fail(f"审批服务无法启动，主人的 Claude 任务将以只读运行：{problem}")
         else:
             wait = lark.format_duration(approval_timeout(config))
-            checks.info(f"审批：开启。主人的 Claude 任务遇到需要权限的操作会先在话题里请求 /ok（最多等 {wait}）")
+            owner_runs = any(
+                config.approvals if binding.approvals is None else binding.approvals for binding in config.bindings
+            )
+            who = "主人的 Claude 任务遇到需要权限的操作" if owner_runs else "成员修改主人的飞书文档"
+            checks.info(f"审批：开启。{who}会先在话题里请求 /ok（最多等 {wait}）")
+        docs = [str(binding.path) for binding in config.bindings if binding.member_docs]
+        if docs:
+            checks.info(f"成员文档：{', '.join(docs)} 的其他成员可读飞书文档、改自己的文档（以机器人身份）")
     if config.agent_timeout_seconds:
         checks.info(f"任务时限：{config.agent_timeout_seconds}s")
     if not config.flag_topics:

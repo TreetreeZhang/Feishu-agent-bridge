@@ -12,6 +12,7 @@
 - 随时可以 `/stop` 中止、`/status` 查看进度、`/use codex` 换 agent、`/model opus` 换模型。
 - 模型繁忙或连接中断时自动重试一次；任务没有固定时长上限，只有长时间没有任何输出才会被终止。
 - 群主人可以改代码，其他成员只读；可选开启审批，让 Claude 执行命令前先在话题里征得同意。
+- 可选让其他成员通过机器人读飞书文档、改自己的文档；改主人的文档要主人在话题里批准。
 
 ## 快速开始
 
@@ -203,6 +204,7 @@ feishu-bridge dashboard          # 以 lark-cli 用户的身份建多维表格�
 | `folders[].allowed_senders` | 空（群里所有人） | 只允许这些 open_id 使用该群的机器人 |
 | `folders[].writers` | 空 | 在这个群里可以改代码、跑命令的非主人 open_id（自动算进 `allowed_senders`）；开了审批时由主人批准 |
 | `folders[].approvals` / `approvals` | `false` | 主人的 Claude 任务执行操作前先审批 |
+| `folders[].member_docs` | `false` | 其他成员的（只读）Claude 任务可以读飞书文档、改自己是所有者的 docx；改主人的文档要主人 `/ok`，别人的文档一律拒绝。都以机器人身份调用，成员要先把自己的文档分享给机器人（可编辑） |
 | `default_profile` | 已安装的第一个：claude → codex → cursor | 新话题使用的 agent/profile |
 | `agent_profiles` | 内置 `claude`、`codex`、`cursor` | 自定义 profile，见下 |
 | `idle_timeout_seconds` | `3600` | agent 多久没有任何输出就终止；`null` 关闭 |

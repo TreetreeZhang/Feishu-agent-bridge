@@ -61,7 +61,7 @@ KNOWN_KEYS = frozenset(
         "auto_bind",
     }
 )
-FOLDER_KEYS = frozenset({"path", "chat_id", "allowed_senders", "approvals", "writers"})
+FOLDER_KEYS = frozenset({"path", "chat_id", "allowed_senders", "approvals", "member_docs", "writers"})
 DIRECT_KEYS = frozenset({"path"})
 DASHBOARD_KEYS = frozenset({"base_token", "topics_table", "runs_table", "url"})
 AUTO_BIND_KEYS = frozenset({"root", "folder"})
@@ -75,6 +75,8 @@ class FolderBinding:
     allowed_senders: frozenset[str]
     approvals: bool | None = None  # None: use BridgeConfig.approvals
     direct: bool = False  # an owner's private chat with the bot, in the direct_messages folder (not in folders[])
+    # Non-owners' (read-only) Claude runs also get Feishu document tools: read, and edit their own documents.
+    member_docs: bool = False
     # Non-owners whose runs in this chat may write, like an owner's; owner-only commands stay owner-only.
     writers: frozenset[str] = frozenset()
 
@@ -252,6 +254,7 @@ def _parse_bindings(raw: dict) -> tuple[FolderBinding, ...]:
                 chat_id=chat_id,
                 allowed_senders=allowed | writers if allowed else allowed,  # writers are always admitted
                 approvals=_optional_bool(item.get("approvals"), f"{where}.approvals"),
+                member_docs=bool(_optional_bool(item.get("member_docs"), f"{where}.member_docs")),
                 writers=writers,
             )
         )
