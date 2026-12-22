@@ -6,6 +6,7 @@ from feishu_bridge.bridge.core import BridgeCore, Incoming
 from feishu_bridge.config import ALL_MEMBERS, AgentProfile, FolderBinding
 from feishu_bridge.lark import code_span, escape_markdown
 from feishu_bridge.runners.base import DocAccess
+from feishu_bridge.runners.claude import can_limit_edits
 from feishu_bridge.store import Session
 
 
@@ -106,6 +107,16 @@ class Profiles(BridgeCore):
             requester=incoming.sender_id,
             owners=tuple(sorted(self.config.write_senders)),
             lark_cli=self.config.lark_cli,
+        )
+
+    def _may_edit_attachments(self, incoming: Incoming, agent: str, access: str) -> bool:
+        """A member's read-only Claude run may change the topic's attachments (the bridge's copies), nothing else."""
+        return (
+            access == "readonly"
+            and agent == "claude"
+            and not self._may_write(incoming)  # read-only because approvals are down: stays read-only
+            and self.attachments.topic_dir(incoming.key).is_dir()
+            and can_limit_edits(self.attachments.topic_dir(incoming.key))
         )
 
     def _readonly_unavailable(self, access: str, agent: str) -> bool:

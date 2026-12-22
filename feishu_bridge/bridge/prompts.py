@@ -29,12 +29,22 @@ def build_prompt(
     origin: str = "",
     outbox: Path | None = None,
     docs: bool = False,
+    edit_dir: Path | None = None,
+    edit_commands: bool = False,
 ) -> str:
     """The prompt for one topic message: working-directory and permission preamble, then the user's text.
 
-    `outbox` (runs that may write) is where the agent leaves files to send back to the topic.
+    `outbox` (runs that may write) is where the agent leaves files to send back to the topic. `edit_dir` is the
+    attachment directory a read-only run may change, `edit_commands` whether it can run commands there.
     """
-    if access == "readonly":
+    if access == "readonly" and edit_dir is not None:
+        how = "Edit、Write 或 feishu_files 的 run 工具（在里面执行命令）" if edit_commands else "Edit、Write"
+        permission = (
+            f"你能读取工作目录并回答。本话题的附件目录 {edit_dir} 里的文件，你可以按请求修改、新建"
+            f"{'、移动、删除、打包' if edit_commands else ''}（用 {how}）；"
+            "除此之外的本地文件一律不能修改、创建、删除或移动。"
+        )
+    elif access == "readonly":
         permission = "你只能读取工作目录并回答，禁止修改、创建、删除或移动任何本地文件。"
     elif access == "ask":
         permission = "你可以按请求修改工作目录并运行验证；需要权限的操作会先请飞书话题里的 owner 批准。"

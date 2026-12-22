@@ -69,6 +69,14 @@
   session over, first post a short "🔁 重试上一条请求" / "🔀 切换到 …" reply that the run's status card follows. Without
   the `card.action.trigger` callback these commands send the text command list, as `/help` did before.
 
+- Members can have the attachments of their topic changed: in a topic with attachments, other members' (read-only)
+  Claude runs may edit, create, move, delete and pack files in that topic's attachment directory, and files left in
+  the outbox are posted to the topic as for owners. Everything else stays read-only. Edit and Write are limited by
+  path rules; commands (a `run` tool served by `feishu_bridge.mcp_files`) are confined to the same directories by
+  Landlock and seccomp (`feishu_bridge.confine`), which need no root and work where bubblewrap does not. They have no
+  network and cannot read the project or the home directory. On hosts without Landlock ABI 6 (Linux 6.12) or x86-64
+  only Edit and Write are offered. `/status` and `feishu-bridge check` show it.
+
 ### Changed
 
 - Attachments may be up to 1 GB each and 2 GB per message (were 50 MB and 100 MB), with 15 minutes to download, and

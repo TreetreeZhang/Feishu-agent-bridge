@@ -412,7 +412,7 @@ class AttachmentStore:
 
     Layout: `<root>/inbox/<topic>/<message_id>/<N>/<name>` (one directory per attachment, so the original
     name is kept) and `<root>/outbox/<message_id>/`. A topic's inbox directory is what a run may read, so a
-    read-only agent sees the files of its own topic and nothing else.
+    read-only agent sees the files of its own topic and nothing else; a member's Claude run may also change them.
     """
 
     def __init__(
@@ -459,6 +459,23 @@ class AttachmentStore:
         """Existing directories a run should be granted (RunRequest.extra_dirs)."""
         candidates = [self.topic_dir(topic)] + ([outbox] if outbox is not None else [])
         return tuple(path for path in candidates if path.is_dir())
+
+    def neutralize(self, topic: str) -> None:
+        """Rename what a member's run may have left in the topic's directory that an agent or git would obey: hidden
+        names (`.claude/`, `.git/`) and instruction files, as safe_name() does for downloads and unpacked zips.
+
+        Called before every run in the topic, since the next one may be an owner's.
+        """
+        for parent, directories, files in os.walk(self.topic_dir(topic), topdown=False):
+            for name in (*directories, *files):
+                if not name.startswith(".") and name.lower() not in RESERVED_NAMES:
+                    continue
+                target = Path(parent, safe_name(name, "_"))
+                count = 1
+                while os.path.lexists(target):
+                    count += 1
+                    target = Path(parent, f"{count}-{safe_name(name, '_')}")
+                os.rename(Path(parent, name), target)
 
     # -- inbound
 

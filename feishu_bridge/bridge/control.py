@@ -168,6 +168,8 @@ class ControlCommands(BridgeCore):
             access_label = "只读（审批服务不可用）"
         elif self._readonly_unavailable(access, agent):
             access_label += "（沙箱已关闭，当前 agent 不能只读运行）"
+        elif self._may_edit_attachments(incoming, agent, access):
+            access_label += "（可以改本话题的附件）"
         header = f"**{escape_markdown(profile.name)}** · {escape_markdown(agent)} · {escape_markdown(model)}"
         items = [f"会话：{code_span(thread_id) if thread_id else '未开始'}", f"你的权限：{access_label}"]
         task = self._running_task(incoming.key)

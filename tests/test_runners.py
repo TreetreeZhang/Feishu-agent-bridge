@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from feishu_bridge.mcp_files import DIRS_ENV
 from feishu_bridge.runners import build_runners
 from feishu_bridge.runners.base import (
     AgentCancelled,
@@ -566,6 +567,33 @@ class ClaudeRunnerTests(unittest.TestCase):
         # Without docs the read-only arguments are unchanged.
         plain = SubprocessClaude("claude", None).command(request(approval=ApprovalChannel("/tmp/a.sock", "tok")))
         self.assertEqual(tuple(plain[5:-2]), READONLY_ARGS)
+
+    def test_readonly_command_that_may_edit_the_attachments(self) -> None:
+        dirs = (Path("/state/inbox/topic"), Path("/state/outbox/om_1"))
+        claude = SubprocessClaude("claude", None)
+        command = claude.command(request(extra_dirs=dirs, edit_dirs=dirs))
+        rules = "Edit(//state/inbox/topic/**),Edit(//state/outbox/om_1/**)"
+        self.assertEqual(option(command, "--tools"), "Read,Grep,Glob,WebFetch,WebSearch,Edit,Write")
+        self.assertEqual(option(command, "--allowedTools"), f"WebFetch,WebSearch,{rules}")
+        self.assertEqual(option(command, "--disallowedTools"), "Bash,MultiEdit,NotebookEdit")
+        self.assertEqual(option(command, "--permission-mode"), "dontAsk")
+        self.assertIn("--restricted", command)
+        self.assertNotIn("--mcp-config", command)
+        docs = DocAccess("ou_member", ("ou_owner",), "lark-cli")
+        command = claude.command(request(extra_dirs=dirs, edit_dirs=dirs, edit_commands=True, docs=docs))
+        self.assertEqual(
+            option(command, "--allowedTools"),
+            f"WebFetch,WebSearch,{rules},"
+            "mcp__feishu_docs__read_doc,mcp__feishu_docs__update_doc,mcp__feishu_files__run",
+        )
+        servers = json.loads(option(command, "--mcp-config"))["mcpServers"]
+        self.assertEqual(list(servers), ["feishu_docs", "feishu_files"])
+        self.assertEqual(json.loads(servers["feishu_files"]["env"][DIRS_ENV]), [str(path) for path in dirs])
+        # Commands without directories to confine them to are never offered.
+        self.assertEqual(tuple(claude.command(request(edit_commands=True))[5:-2]), READONLY_ARGS)
+        for odd in ("/state/a b", "/state/x)", "/state/*", "/state/a,Edit", "relative"):
+            with self.subTest(odd), self.assertRaises(ValueError):
+                claude.command(request(edit_dirs=(Path(odd),)))
 
     def test_document_tool_steps(self) -> None:
         folder = Path("/repo")

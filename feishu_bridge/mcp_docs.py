@@ -71,9 +71,9 @@ LarkCall = Callable[..., dict[str, Any]]  # (args, *, stdin=None) -> data
 AskOwner = Callable[[str, dict[str, Any]], dict[str, Any]]  # (summary, input) -> {"behavior": ...}
 
 
-def claude_docs_args(docs: DocAccess, approval: ApprovalChannel | None, readonly_args: Callable[..., list[str]]):
-    """`claude -p` permission arguments for a read-only run that also gets this server's tools."""
-    from feishu_bridge.runners.base import DOCS_MCP_SERVER, DOCS_MODULE, DOCS_READ_TOOL, DOCS_UPDATE_TOOL
+def docs_server(docs: DocAccess, approval: ApprovalChannel | None) -> dict[str, Any]:
+    """The mcpServers entry that starts this server for a read-only run."""
+    from feishu_bridge.runners.base import DOCS_MODULE
 
     package_root = str(Path(__file__).resolve().parent.parent)
     # Same bootstrap as the approval server: never import from the agent's workspace.
@@ -91,13 +91,7 @@ def claude_docs_args(docs: DocAccess, approval: ApprovalChannel | None, readonly
     if approval is not None:
         env[SOCKET_ENV] = approval.socket_path
         env[TOKEN_ENV] = approval.token
-    config = {
-        "mcpServers": {
-            DOCS_MCP_SERVER: {"type": "stdio", "command": sys.executable, "args": ["-c", bootstrap], "env": env}
-        }
-    }
-    tools = tuple(f"mcp__{DOCS_MCP_SERVER}__{tool}" for tool in (DOCS_READ_TOOL, DOCS_UPDATE_TOOL))
-    return readonly_args(allowed=tools, mcp_config=json.dumps(config, ensure_ascii=False))
+    return {"type": "stdio", "command": sys.executable, "args": ["-c", bootstrap], "env": env}
 
 
 def _text(value: Any, name: str, *, required: bool = False) -> str:

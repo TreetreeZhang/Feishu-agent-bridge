@@ -11,6 +11,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from feishu_bridge import confine
 from feishu_bridge.attachments import Attachment, AttachmentStore, files_root
 from feishu_bridge.config import AgentProfile, BridgeConfig, FolderBinding, load_bindings
 from feishu_bridge.lark import MAX_MESSAGE_CHARS, LarkMessenger, ProgressReply, escape_markdown, split_text
@@ -119,6 +120,8 @@ class BridgeCore:
         self.follow_lock = threading.Lock()  # one /follow at a time: ownership check, new topic, binding
         # Inbound attachment downloads and the per-run outbox, next to the database. Replaced in tests.
         self.attachments = AttachmentStore(files_root(config.db_path), config.lark_cli, config.identity)
+        # Whether members' runs may run commands on their topic's attachments. Replaced in tests.
+        self.confined_commands = not confine.unavailable()
         # Set by the CLI when configured: the Base mirror of topics and runs, and 标记 for the lark-cli user.
         self.dashboard: DashboardSync | None = None
         self.flags: TopicFlags | None = None

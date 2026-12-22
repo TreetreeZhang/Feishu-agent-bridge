@@ -23,7 +23,8 @@ share agent context; do not mix mutually untrusted users in one topic.
   It applies only in that chat and grants no owner commands (profile/model
   switching, `/new`, `/sessions`, `/follow`, `/ok`). Writers are always admitted,
   also when `allowed_senders` is set.
-- Everyone else admitted by the chat allowlist gets read-only execution.
+- Everyone else admitted by the chat allowlist gets read-only execution. Their Claude runs may
+  still change the attachments of their topic (see "Attachments and buttons").
 - `/stop` is allowed for owners and for the sender of the running task. `/ok` and
   `/no` are owner-only. Retrying a pending request requires its original sender and
   uses their current permissions. A retry is a new execution and can repeat partial
@@ -81,14 +82,33 @@ share agent context; do not mix mutually untrusted users in one topic.
 
 - Images and files sent in a topic are downloaded as the bot into `<db>.attachments/`
   (directories 0700, sanitised names, size limits) and kept for 7 days. A run can
-  read only its own topic's attachments plus, for owners, its outbox; read-only
+  read only its own topic's attachments plus its outbox if it has one; read-only
   Claude runs stay confined to the repository and those directories.
+- In a topic that has attachments, a member's Claude run may change that topic's attachment
+  directory and its own outbox. The directory is the unit: any member can change files
+  someone else sent to the same topic, owners included, so an owner should not have the
+  agent run a script from there that members could have edited. The files are the bridge's
+  copies; the originals in Feishu do not change. Runs that are read-only because the
+  approval service is down do not get this.
+  - Edit and Write are pre-approved by path rules for those directories; `dontAsk` denies them
+    elsewhere, the bound folder included.
+  - Commands go through `feishu_bridge.confine` (Landlock and seccomp, inherited by every child
+    process). They run as the bridge's user but can open only system directories (read-only) and
+    those two directories, and have no sockets, network, `/proc`, links, or access to other
+    processes. chmod, chown and setting times are reported as done without effect, because
+    Landlock does not cover them. Existence and metadata of other paths can still be probed
+    (`stat`). A command ends after at most 10 minutes, with everything it started, or when
+    less than 5 GB of disk is free. Hosts without Landlock ABI 6 (Linux 6.12) or x86-64 get no
+    commands; nothing falls back to unconfined execution.
+  - Before every run in the topic, hidden names (`.claude/`, `.git/`) and agent instruction
+    files in the directory are renamed, so a member cannot leave instructions, settings or git
+    hooks for an owner's later run.
 - Any admitted member can send up to 1 GB per attachment and 2 GB per message. Zips are
   unpacked next to the download (at most 5000 files and 2 GB; links are left out, paths
   cannot leave the directory, `.claude/` and agent instruction files are renamed). Nothing
   from an attachment is executed by the bridge.
-- Only owner runs get an outbox. Files the agent puts there are posted to the topic
-  after the answer; anything placed there is visible to every member of the group.
+- Owner runs, and members' runs that may change attachments, get an outbox. Files the agent
+  puts there are posted to the topic after the answer; anything placed there is visible to every member of the group.
 - Card buttons carry no authority of their own: each click is checked against the
   clicking user's open_id with the same rules as the text commands (approve/deny:
   owners; stop: owners or the task's sender; retry: the original sender).

@@ -14,12 +14,11 @@ from feishu_bridge.mcp_docs import (
     DocError,
     DocsServer,
     DocTools,
-    claude_docs_args,
+    docs_server,
     lark_call,
 )
 from feishu_bridge.mcp_permission import SOCKET_ENV, TOKEN_ENV
 from feishu_bridge.runners.base import ApprovalChannel, DocAccess
-from feishu_bridge.runners.claude import readonly_args
 
 DOC_URL = "https://example.feishu.cn/wiki/WikiNodeToken123"
 
@@ -233,25 +232,17 @@ class LarkCallTests(unittest.TestCase):
         self.assertEqual(calls, [(["lark-cli", "docs", "+update", "--doc=x", "--content=-"], "正文")])
 
 
-class ClaudeDocsArgsTests(unittest.TestCase):
+class DocsServerConfigTests(unittest.TestCase):
     def test_server_config_carries_identity_and_approval_channel(self) -> None:
         docs = DocAccess("ou_member", ("ou_a", "ou_b"), "/opt/lark-cli")
-        args = claude_docs_args(docs, ApprovalChannel("/run/a.sock", "tok"), readonly_args)
-        self.assertIn("--restricted", args)
-        self.assertEqual(
-            args[args.index("--allowedTools") + 1],
-            "WebFetch,WebSearch,mcp__feishu_docs__read_doc,mcp__feishu_docs__update_doc",
-        )
-        self.assertIn("Bash", args[args.index("--disallowedTools") + 1])
-        server = json.loads(args[args.index("--mcp-config") + 1])["mcpServers"]["feishu_docs"]
+        server = docs_server(docs, ApprovalChannel("/run/a.sock", "tok"))
         self.assertEqual(server["command"], sys.executable)
         env = server["env"]
         self.assertEqual(
             (env[REQUESTER_ENV], env[OWNERS_ENV], env[LARK_CLI_ENV], env[SOCKET_ENV], env[TOKEN_ENV]),
             ("ou_member", "ou_a,ou_b", "/opt/lark-cli", "/run/a.sock", "tok"),
         )
-        without = json.loads(claude_docs_args(docs, None, readonly_args)[-1])["mcpServers"]["feishu_docs"]["env"]
-        self.assertNotIn(SOCKET_ENV, without)
+        self.assertNotIn(SOCKET_ENV, docs_server(docs, None)["env"])
 
 
 if __name__ == "__main__":

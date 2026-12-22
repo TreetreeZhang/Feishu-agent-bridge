@@ -25,7 +25,7 @@ SessionCallback = Callable[[str], None]
 LineCallback = Callable[[str], None]
 
 # Access levels a run can be granted.
-#   readonly: may read the workspace and answer; must not modify anything.
+#   readonly: may read the workspace and answer; must not modify anything outside RunRequest.edit_dirs.
 #   write:    may modify the workspace and run commands without asking.
 #   ask:      like write, but each permission-requiring action is approved in the
 #             Feishu topic first (Claude only; other agents treat it as write).
@@ -41,6 +41,11 @@ DOCS_MCP_SERVER = "feishu_docs"
 DOCS_READ_TOOL = "read_doc"
 DOCS_UPDATE_TOOL = "update_doc"
 DOCS_MODULE = "feishu_bridge.mcp_docs"
+
+# Contract between the Claude runner and feishu_bridge.mcp_files.
+FILES_MCP_SERVER = "feishu_files"
+FILES_RUN_TOOL = "run"
+FILES_MODULE = "feishu_bridge.mcp_files"
 
 
 @dataclass(frozen=True)
@@ -80,6 +85,10 @@ class RunRequest:
     # Codex gets --add-dir only under workspace-write, since its sandboxes already read the whole disk.
     extra_dirs: tuple[Path, ...] = ()
     docs: DocAccess | None = None  # readonly Claude runs only: add the Feishu document tools
+    # readonly Claude runs only: the directories (some of extra_dirs) whose files the run may change, and whether it
+    # may also run commands there (feishu_bridge.confine works on this host).
+    edit_dirs: tuple[Path, ...] = ()
+    edit_commands: bool = False
 
 
 @dataclass(frozen=True)

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 import shlex
 import threading
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +17,8 @@ from feishu_bridge.runners.base import (
     DOCS_MCP_SERVER,
     DOCS_READ_TOOL,
     DOCS_UPDATE_TOOL,
+    FILES_MCP_SERVER,
+    FILES_RUN_TOOL,
     AgentCancelled,
     AgentError,
     AgentResult,
@@ -42,26 +47,44 @@ LOGGER = logging.getLogger(__name__)
 # - `--restricted` confines the file tools to the workspace plus any `--add-dir` directories (the run's
 #   attachments), so a non-owner cannot read credentials elsewhere on disk; it also ignores
 #   user/project/local settings files (hooks, allow rules, env, model).
+# With `edit_dirs` (the topic's attachments) Edit and Write are added, pre-approved by path rules for those
+# directories only: `dontAsk` denies them everywhere else, the workspace included.
 READONLY_TOOLS = ("Read", "Grep", "Glob", "WebFetch", "WebSearch")
 READONLY_DENIED_TOOLS = ("Bash", "Edit", "Write", "MultiEdit", "NotebookEdit")
+EDIT_TOOLS = ("Edit", "Write")
 
 
-def readonly_args(allowed: tuple[str, ...] = (), mcp_config: str = "") -> list[str]:
-    """Read-only arguments; `allowed` pre-approves extra (MCP) tools served by `mcp_config`."""
+def can_limit_edits(directory: Path) -> bool:
+    """Whether a permission rule can name `directory`: other characters could widen the rule or its pattern."""
+    return re.fullmatch(r"(/[\w.@+-]+)+", str(directory)) is not None
+
+
+def edit_rules(directories: Sequence[Path]) -> list[str]:
+    """Permission rules for changing files below `directories` ("Edit" rules cover Write too)."""
+    if not all(can_limit_edits(directory) for directory in directories):
+        raise ValueError("附件目录的路径含有权限规则不支持的字符")
+    return [f"Edit(/{directory}/**)" for directory in directories]
+
+
+def readonly_args(
+    allowed: Sequence[str] = (), servers: dict[str, Any] | None = None, edit_dirs: Sequence[Path] = ()
+) -> list[str]:
+    """Read-only arguments; `allowed` pre-approves extra tools, served by the MCP `servers`."""
+    editing = EDIT_TOOLS if edit_dirs else ()
     args = [
         "--restricted",
         "--permission-mode",
         "dontAsk",
         "--tools",
-        ",".join(READONLY_TOOLS),
+        ",".join((*READONLY_TOOLS, *editing)),
         "--allowedTools",
-        ",".join(("WebFetch", "WebSearch", *allowed)),
+        ",".join(("WebFetch", "WebSearch", *edit_rules(edit_dirs), *allowed)),
         "--disallowedTools",
-        ",".join(READONLY_DENIED_TOOLS),
+        ",".join(tool for tool in READONLY_DENIED_TOOLS if tool not in editing),
         "--strict-mcp-config",
     ]
-    if mcp_config:
-        args.extend(["--mcp-config", mcp_config])
+    if servers:
+        args.extend(["--mcp-config", json.dumps({"mcpServers": servers}, ensure_ascii=False)])
     return args
 
 
@@ -70,6 +93,7 @@ WRITE_ARGS = ("--permission-mode", "bypassPermissions")
 APPROVAL_PROMPT_TOOL = f"mcp__{APPROVAL_MCP_SERVER}__{APPROVAL_TOOL}"
 DOCS_READ_STEP = f"mcp__{DOCS_MCP_SERVER}__{DOCS_READ_TOOL}"
 DOCS_UPDATE_STEP = f"mcp__{DOCS_MCP_SERVER}__{DOCS_UPDATE_TOOL}"
+FILES_RUN_STEP = f"mcp__{FILES_MCP_SERVER}__{FILES_RUN_TOOL}"
 
 # HTTP statuses / API error types reported in the result event that are worth one retry.
 _TRANSIENT_STATUS = {429, 500, 502, 503, 504, 529}
@@ -101,11 +125,19 @@ class SubprocessClaude:
     def permission_args(self, request: RunRequest) -> list[str]:
         check_access(request.access)
         if request.access == "readonly":
-            if request.docs is None:
-                return list(READONLY_ARGS)
-            from feishu_bridge.mcp_docs import claude_docs_args
+            allowed: list[str] = []
+            servers: dict[str, Any] = {}
+            if request.docs is not None:
+                from feishu_bridge.mcp_docs import docs_server
 
-            return claude_docs_args(request.docs, request.approval, readonly_args)
+                servers[DOCS_MCP_SERVER] = docs_server(request.docs, request.approval)
+                allowed += [DOCS_READ_STEP, DOCS_UPDATE_STEP]
+            if request.edit_dirs and request.edit_commands:
+                from feishu_bridge.mcp_files import files_server
+
+                servers[FILES_MCP_SERVER] = files_server(request.edit_dirs)
+                allowed.append(FILES_RUN_STEP)
+            return readonly_args(allowed, servers, request.edit_dirs)
         if request.access == "write":
             return list(WRITE_ARGS)
         if request.approval is None:
@@ -268,6 +300,8 @@ def claude_step(name: str, tool_input: Any, folder: Path) -> str:
         return step_label("读取文档", args.get("doc") or "")
     if name == DOCS_UPDATE_STEP:
         return step_label("修改文档", args.get("doc") or "")
+    if name == FILES_RUN_STEP:
+        return step_label("命令", args.get("command") or "")
     if name == APPROVAL_PROMPT_TOOL:
         return ""  # internal permission gate (access="ask"), not a step the user asked for
     if name.startswith("mcp__"):

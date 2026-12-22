@@ -124,14 +124,17 @@ class AgentRuns(BridgeCore):
                 self.store.set_run_thread(run_id, thread_id)
 
         docs = self._doc_access(incoming, agent, access)
+        # The names an agent treats as instructions or settings are kept out of a directory members can change.
+        self.attachments.neutralize(key)
+        edits = self._may_edit_attachments(incoming, agent, access)
 
         def body(task: RunningTask) -> AgentResult:
             # Document tools use the broker for an owner's approval of edits to an owner's document.
             wants_channel = access == "ask" or (docs is not None and self.approvals is not None)
             channel = self._open_approvals(incoming, task) if wants_channel else None
             hooks = self._hooks(task, on_session)
-            # Runs that may write get an outbox whose files are sent to the topic after the answer.
-            outbox = self.attachments.open_outbox(run_id) if access != "readonly" else None
+            # Runs that may write or edit attachments get an outbox whose files are sent to the topic after the answer.
+            outbox = self.attachments.open_outbox(run_id) if access != "readonly" or edits else None
             extra_dirs = self.attachments.run_dirs(key, outbox)  # this topic's attachments + the outbox
 
             def make_request() -> RunRequest:
@@ -146,6 +149,8 @@ class AgentRuns(BridgeCore):
                         origin=incoming.message_id if syncing else "",
                         outbox=outbox,
                         docs=docs is not None,
+                        edit_dir=self.attachments.topic_dir(key) if edits else None,
+                        edit_commands=self.confined_commands,
                     ),
                     thread_id=thread_id,
                     access=access,
@@ -155,6 +160,8 @@ class AgentRuns(BridgeCore):
                     cancel=task.cancel,
                     extra_dirs=extra_dirs,
                     docs=docs,
+                    edit_dirs=extra_dirs if edits else (),
+                    edit_commands=self.confined_commands,
                 )
 
             try:
@@ -180,7 +187,7 @@ class AgentRuns(BridgeCore):
 
         def on_delivered() -> None:
             self.store.clear_pending_request(key)
-            if access != "readonly":
+            if access != "readonly" or edits:
                 self._send_outbox(incoming.message_id, run_id)
 
         try:

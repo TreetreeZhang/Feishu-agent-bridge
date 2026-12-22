@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from feishu_bridge import __version__, lark, sandbox, setup
+from feishu_bridge import __version__, confine, lark, sandbox, setup
 from feishu_bridge.config import (
     DEFAULT_CONFIG_PATH,
     SUPPORTED_AGENTS,
@@ -524,6 +524,11 @@ def command_check(args: argparse.Namespace, env: Env) -> int:
     else:
         hint = '本机 bwrap 可用，可改为 "auto"' if works else "本机 bwrap 也不可用"
         checks.info(f"沙箱：已在配置中关闭（{hint}）。{readonly_note}")
+    reason = confine.unavailable()
+    if reason:
+        checks.info(f"附件：非主人的 Claude 任务只能用编辑工具改本话题的附件，不能在里面跑命令（{reason}）")
+    else:
+        checks.ok("附件：非主人的 Claude 任务可以改本话题的附件，命令由 Landlock 限制在附件目录内")
     if approvals_wanted(config):
         problem = approval_socket_problem(approval_socket_path(config))
         if problem:

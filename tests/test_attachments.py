@@ -852,16 +852,76 @@ class BridgeAttachmentTests(unittest.TestCase):
         self.assertIn("`b.txt`", notices[0])
         self.assertEqual(bridge.store.message_status("om_1"), "completed")
 
-    def test_readonly_runs_get_no_outbox(self) -> None:
+    def test_member_may_change_the_attachments_of_the_topic(self) -> None:
+        for commands in (True, False):
+            with self.subTest(commands=commands):
+                self.cli.calls.clear()
+                bridge, runners, _ = self.bridge(default_profile="claude")
+                bridge.confined_commands = commands
+                key = f"om_ro{commands}"
+
+                def leave_file(request, hooks):
+                    (request.edit_dirs[-1] / "new.txt").write_text("x")
+
+                runners["claude"].script = [leave_file]
+                event = message(key, "![Image](img_x) 改一下", message_type="post", sender_id="ou_guest")
+                bridge.handle_event(event)
+                (request,) = runners["claude"].requests
+                topic = bridge.attachments.topic_dir(f"oc_chat:{key}")
+                self.assertEqual(request.access, "readonly")
+                self.assertEqual(request.edit_dirs, (topic, bridge.attachments.outbox_dir(key)))
+                self.assertEqual(request.extra_dirs, request.edit_dirs)
+                self.assertEqual(request.edit_commands, commands)
+                self.assertIn(f"本话题的附件目录 {topic}", request.prompt)
+                self.assertIn("除此之外的本地文件一律不能修改", request.prompt)
+                self.assertEqual("run 工具" in request.prompt, commands)
+                self.assertEqual(len(self.uploads()), 1)
+                status = bridge.status_text(
+                    bridge._incoming(message("om_s", "/status", sender_id="ou_guest", root_id=key))
+                )
+                self.assertIn("只读（可以改本话题的附件）", status)
+
+    def test_members_without_attachments_or_claude_stay_read_only(self) -> None:
         bridge, runners, _ = self.bridge(default_profile="claude")
-        event = message("om_ro", "![Image](img_x) 这是什么", message_type="post", sender_id="ou_guest")
-        bridge.handle_event(event)
-        (request,) = runners["claude"].requests
-        self.assertEqual(request.access, "readonly")
-        self.assertEqual(request.extra_dirs, (bridge.attachments.topic_dir("oc_chat:om_ro"),))
-        self.assertNotIn("自动发到飞书话题", request.prompt)
-        self.assertFalse(bridge.attachments.outbox_dir("om_ro").exists())
-        self.assertEqual(self.uploads(), [])
+        bridge.handle_event(message("om_1", "看代码", sender_id="ou_guest"))
+        bridge.handle_event(message("om_2", "![Image](img_x) 看", message_type="post"))  # an owner's run
+        codex, codex_runners, _ = self.bridge()
+        codex.handle_event(message("om_3", "![Image](img_x) 看", message_type="post", sender_id="ou_guest"))
+        member, owner = runners["claude"].requests
+        (other,) = codex_runners["codex"].requests
+        self.assertEqual((member.access, owner.access, other.access), ("readonly", "write", "readonly"))
+        for request in (member, owner, other):
+            self.assertEqual(request.edit_dirs, ())
+            self.assertNotIn("本话题的附件目录", request.prompt)
+        for bridge_, run in ((bridge, "om_1"), (codex, "om_3")):
+            self.assertFalse(bridge_.attachments.outbox_dir(run).exists())
+        self.assertIn("禁止修改", member.prompt)
+
+    def test_names_an_agent_obeys_are_renamed_before_the_next_run(self) -> None:
+        bridge, runners, _ = self.bridge(default_profile="claude")
+        bridge.handle_event(message("om_1", "![Image](img_x) 改", message_type="post", sender_id="ou_guest"))
+        topic = bridge.attachments.topic_dir("oc_chat:om_1")
+        for name in (
+            ".claude/skills/x/SKILL.md",
+            "om_1/.git/hooks/post-commit",
+            "om_1/a/CLAUDE.md",
+            "om_1/a/agents.md",
+        ):
+            (topic / name).parent.mkdir(parents=True, exist_ok=True)
+            (topic / name).write_text("x")
+        (topic / "om_1/git").mkdir()
+        bridge.handle_event(message("om_2", "继续", root_id="om_1", reply_to="om_1"))
+        names = {str(path.relative_to(topic)) for path in topic.rglob("*") if path.is_file()}
+        self.assertEqual(
+            names - {"om_1/1/image.png"},
+            {
+                "claude/skills/x/SKILL.md",
+                "om_1/2-git/hooks/post-commit",
+                "om_1/a/附件-CLAUDE.md",
+                "om_1/a/附件-agents.md",
+            },
+        )
+        self.assertEqual(len(runners["claude"].requests), 2)
 
     def test_attachments_that_all_fail_without_text_are_reported_without_a_run(self) -> None:
         bridge, runners, lark = self.bridge()
