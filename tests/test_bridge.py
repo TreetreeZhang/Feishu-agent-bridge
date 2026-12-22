@@ -851,6 +851,21 @@ class BridgeTests(unittest.TestCase):
         bridge.approvals = FakeBroker()
         self.assertEqual(bridge.access_for(writer, "claude"), "ask")  # an owner approves, as for owners
 
+    def test_all_members_writers_write_in_their_chat(self) -> None:
+        other = self.folder / "other"
+        other.mkdir()
+        bindings = (
+            FolderBinding(self.folder, "oc_chat", frozenset(), writers=frozenset({"*"})),
+            FolderBinding(other, "oc_other", frozenset()),
+        )
+        bridge, runners, lark = make_bridge(make_config(self.folder, bindings=bindings))
+        bridge.handle_event(message("om_1", "改一下 README", sender_id="ou_anyone"))
+        self.assertEqual(runners["codex"].requests[-1].access, "write")
+        bridge.handle_event(message("om_2", "改一下 README", sender_id="ou_anyone", chat_id="oc_other"))
+        self.assertEqual(runners["codex"].requests[-1].access, "readonly")
+        bridge.handle_event(message("om_3", "/model opus", sender_id="ou_anyone", root_id="om_1"))
+        self.assertIn("只有 owner 可以切换模型", lark.replies[-1][1])
+
     def test_folder_profile_starts_its_chats_topics(self) -> None:
         other = self.folder / "other"
         other.mkdir()

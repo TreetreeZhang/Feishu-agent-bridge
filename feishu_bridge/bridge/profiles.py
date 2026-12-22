@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from feishu_bridge.bridge.core import BridgeCore, Incoming
-from feishu_bridge.config import AgentProfile, FolderBinding
+from feishu_bridge.config import ALL_MEMBERS, AgentProfile, FolderBinding
 from feishu_bridge.lark import code_span, escape_markdown
 from feishu_bridge.runners.base import DocAccess
 from feishu_bridge.store import Session
@@ -78,7 +78,8 @@ class Profiles(BridgeCore):
     @staticmethod
     def _may_write(incoming: Incoming) -> bool:
         """Owners anywhere; a folder's `writers` only in that folder's chat."""
-        return incoming.owner or incoming.sender_id in incoming.binding.writers
+        writers = incoming.binding.writers
+        return incoming.owner or ALL_MEMBERS in writers or incoming.sender_id in writers
 
     def _approvals_unavailable(self, incoming: Incoming, agent: str) -> bool:
         """Approvals are required for this writer's Claude run but the broker did not start."""

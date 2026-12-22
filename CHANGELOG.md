@@ -34,6 +34,8 @@
   group can default to Codex while the rest stay on Claude. Started topics keep theirs and owners can still `/use`;
   `/status` and `/use` show it, and an undefined name is a config error. Reloads without a restart like the rest of
   `folders`.
+- `folders[].writers` accepts `["*"]`: everyone the chat admits may write there, as listed writers do; who is admitted
+  is still up to `allowed_senders`.
 - Member documents: with `"member_docs": true` on a folder, other members' (read-only) Claude runs there also get two
   Feishu document tools, served by a local MCP server the bridge configures (`feishu_bridge.mcp_docs`): `read_doc`
   reads a document as the bot, and `update_doc` edits a docx as the bot only after checking its owner. The

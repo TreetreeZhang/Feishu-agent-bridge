@@ -62,6 +62,8 @@ KNOWN_KEYS = frozenset(
     }
 )
 FOLDER_KEYS = frozenset({"path", "chat_id", "allowed_senders", "approvals", "member_docs", "profile", "writers"})
+# In folders[].writers: every member the chat admits may write.
+ALL_MEMBERS = "*"
 DIRECT_KEYS = frozenset({"path"})
 DASHBOARD_KEYS = frozenset({"base_token", "topics_table", "runs_table", "url"})
 AUTO_BIND_KEYS = frozenset({"root", "folder"})
@@ -78,6 +80,7 @@ class FolderBinding:
     # Non-owners' (read-only) Claude runs also get Feishu document tools: read, and edit their own documents.
     member_docs: bool = False
     # Non-owners whose runs in this chat may write, like an owner's; owner-only commands stay owner-only.
+    # ALL_MEMBERS ("*") makes every admitted sender a writer.
     writers: frozenset[str] = frozenset()
     profile: str = ""  # profile of this chat's new topics; empty: BridgeConfig.default_profile
 
@@ -260,7 +263,8 @@ def _parse_bindings(raw: dict) -> tuple[FolderBinding, ...]:
             FolderBinding(
                 path=folder_path,
                 chat_id=chat_id,
-                allowed_senders=allowed | writers if allowed else allowed,  # writers are always admitted
+                # Writers are always admitted; ALL_MEMBERS admits nobody new, it only lets the admitted write.
+                allowed_senders=allowed | (writers - {ALL_MEMBERS}) if allowed else allowed,
                 approvals=_optional_bool(item.get("approvals"), f"{where}.approvals"),
                 member_docs=bool(_optional_bool(item.get("member_docs"), f"{where}.member_docs")),
                 writers=writers,
