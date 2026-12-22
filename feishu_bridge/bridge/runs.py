@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 
-from feishu_bridge.attachments import Attachment
+from feishu_bridge.attachments import QuotedMessage, quote_prompt
 from feishu_bridge.bridge.core import BridgeCore, Incoming, RunningTask
 from feishu_bridge.bridge.prompts import RESUME_PROMPT, build_prompt
 from feishu_bridge.cards import action_value
@@ -76,12 +77,22 @@ class AgentRuns(BridgeCore):
             request_text = original = pending.prompt
         else:
             request_text = original = incoming.text
-            quoted_id, quoted = self._quoted_attachments(incoming, session)
-            if incoming.attachments or quoted:
-                # The saved request names the downloaded files, so /retry and a resume keep them (kept 7 days).
-                request_text = original = self.attachments.receive(
-                    key, incoming.message_id, incoming.text, incoming.attachments, quoted_id=quoted_id, quoted=quoted
+            quoted = self._quoted_message(incoming, session)
+            # The saved request names the downloaded files and carries the quoted text, so /retry and a resume
+            # keep them (files for 7 days).
+            if incoming.attachments or (quoted is not None and quoted.attachments):
+                request_text = self.attachments.receive(
+                    key,
+                    incoming.message_id,
+                    incoming.text,
+                    incoming.attachments,
+                    quoted_id=quoted.message_id if quoted is not None else "",
+                    quoted=quoted.attachments if quoted is not None else (),
                 )
+            if quoted is not None:
+                quote = quote_prompt(quoted, requester=incoming.sender_id, offset=len(incoming.attachments))
+                request_text = f"{request_text}\n\n{quote}".strip()
+            original = request_text
             self.store.save_pending_request(key, request_text, incoming.sender_id)
         model_override = session.model_override if session is not None else ""
         model = model_override or profile.model
@@ -224,20 +235,21 @@ class AgentRuns(BridgeCore):
         # A smaller total than remembered cannot continue that session: count it whole.
         return replace(result, cost_usd=total - before if before is not None and before <= total else total)
 
-    def _quoted_attachments(self, incoming: Incoming, session: Session | None) -> tuple[str, tuple[Attachment, ...]]:
-        """(id, attachments) of the message this one quotes, when its files are new to the conversation.
+    def _quoted_message(self, incoming: Incoming, session: Session | None) -> QuotedMessage | None:
+        """The message this one quotes: its text, and its files unless this topic already received them.
 
-        A follow-up in a conversation's thread replies to the root it began with, so that is not looked up again,
-        nor a message whose files this topic already received.
+        None when it quotes nothing. Every plain follow-up in a thread replies to the thread's root, which a
+        conversation in progress has already seen, so that is not looked up again.
         """
         quoted_id = incoming.reply_to
         if not quoted_id or quoted_id == incoming.message_id:
-            return "", ()
-        if session is not None and quoted_id == incoming.root_id:
-            return "", ()
-        if self.attachments.has_received(incoming.key, quoted_id):
-            return "", ()
-        return quoted_id, self.attachments.quoted_attachments(incoming.chat_id, quoted_id)
+            return None
+        if session is not None and incoming.reply_to_root:
+            return None
+        quoted = self.attachments.quoted_message(incoming.chat_id, quoted_id)
+        if quoted.attachments and self.attachments.has_received(incoming.key, quoted_id):
+            return replace(quoted, attachments=(), text=re.sub(r"\[附件\d+\]", "[之前已收到的附件]", quoted.text))
+        return quoted
 
     def _run_with_progress(
         self,

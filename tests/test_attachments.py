@@ -12,16 +12,19 @@ from pathlib import Path
 from feishu_bridge.attachments import (
     ATTACHMENT_ONLY_TEXT,
     MAX_NAME_BYTES,
+    MAX_QUOTE_CHARS,
     MISSING_SCOPE_NOTICE,
     Attachment,
     AttachmentStore,
     AttachmentTooLarge,
     Downloaded,
     Limits,
+    QuotedMessage,
     files_root,
     inbound_prompt,
     outbox_prompt,
     parse_content,
+    quote_prompt,
     run_capped,
     safe_name,
     safe_segment,
@@ -593,7 +596,83 @@ class BridgeAttachmentTests(unittest.TestCase):
         self.assertNotIn("引用消息里的", runners["codex"].requests[2].prompt)
         self.assertEqual(len(self.downloads()), 1)
 
-    def test_quoted_messages_of_other_chats_or_deleted_or_unreadable_add_nothing(self) -> None:
+    def quoted_text(self, message_id: str, content: str, **extra) -> None:
+        """A text message of another member as `im +messages-mget` returns it."""
+        self.cli.messages[message_id] = {
+            "message_id": message_id,
+            "chat_id": "oc_chat",
+            "msg_type": "text",
+            "content": content,
+            "deleted": False,
+            "sender": {"id": "ou_colleague", "name": "小张", "sender_type": "user"},
+            **extra,
+        }
+
+    def lookups(self) -> list[str]:
+        return [flag(command, "--message-ids") for command, _ in self.cli.calls if "+messages-mget" in command]
+
+    def test_a_request_quoting_a_text_message_gets_its_text(self) -> None:
+        """「分析一下这个文档」 quoting a colleague's message with the link: the link is only in the quoted message."""
+        bridge, runners, _ = self.bridge()
+        link = "https://example.feishu.cn/wiki/abc?from=from_copylink"
+        self.quoted_text("om_link", f"{link} 新方案\n第二行")
+        bridge.handle_event(message("om_q", "@_user_1 分析一下这个文档", root_id="om_link", reply_to="om_link"))
+        (first,) = runners["codex"].requests
+        self.assertIn("分析一下这个文档\n\n这条请求引用了小张的消息，原文如下", first.prompt)
+        self.assertTrue(first.prompt.endswith(f"：\n> {link} 新方案\n> 第二行"), first.prompt)
+        self.assertEqual(self.downloads(), [])
+
+        # A plain follow-up in the answer's thread replies to its root: the agent knows it, nothing is repeated.
+        bridge.handle_event(message("om_more", "再细一点", root_id="om_q", reply_to="om_q", mentions=[]))
+        self.assertNotIn("引用了", runners["codex"].requests[1].prompt)
+        self.assertEqual(self.lookups(), ["om_link"])
+
+        # Quoting one particular message inside the thread says which one is meant.
+        self.quoted_text("om_more", "再细一点", sender={"id": "ou_user", "name": "我"})
+        bridge.handle_event(message("om_pick", "@_user_1 指这句", root_id="om_q", reply_to="om_more"))
+        prompt = runners["codex"].requests[2].prompt
+        self.assertEqual(self.lookups(), ["om_link", "om_more"])
+        self.assertIn("指这句\n\n这条请求引用了", prompt)
+        self.assertTrue(prompt.endswith("\n> 再细一点"), prompt)
+
+    def test_retry_keeps_the_quoted_text(self) -> None:
+        bridge, runners, lark = self.bridge()
+        runners["codex"].script = [AgentError("boom")]
+        self.quoted_text("om_link", "https://example.feishu.cn/docx/abc")
+        bridge.handle_event(message("om_q", "@_user_1 看看", root_id="om_link", reply_to="om_link"))
+        lark.wait_for_reply("处理失败")
+        bridge.handle_event(message("om_retry", "@_user_1 /retry", root_id="om_q", reply_to="om_q"))
+        self.assertIn("> https://example.feishu.cn/docx/abc", runners["codex"].requests[1].prompt)
+        self.assertEqual(self.lookups(), ["om_link"])
+
+    def test_a_quoted_post_with_an_image_is_numbered_after_the_requests_own(self) -> None:
+        bridge, runners, _ = self.bridge()
+        self.quoted_text("om_post", "看这张 ![Image](img_q)", msg_type="post")
+        event = message(
+            "om_q", "@_user_1 对比 ![Image](img_a)", message_type="post", root_id="om_post", reply_to="om_post"
+        )
+        bridge.handle_event(event)
+        prompt = runners["codex"].requests[0].prompt
+        self.assertIn("对比 [附件1]", prompt)
+        self.assertIn("- [附件2] 引用消息里的图片：", prompt)
+        self.assertTrue(prompt.endswith("\n> 看这张 [附件2]"), prompt)
+        # Quoted again: the text comes along, the image is not downloaded twice.
+        bridge.handle_event(message("om_again", "@_user_1 再看", root_id="om_q", reply_to="om_post"))
+        self.assertTrue(runners["codex"].requests[1].prompt.endswith("\n> 看这张 [之前已收到的附件]"))
+        self.assertEqual(len(self.downloads()), 2)
+
+    def test_quote_prompt_marks_every_line_and_caps_the_length(self) -> None:
+        quoted = QuotedMessage("om_1", sender_id="ou_a", sender=" 小\n张 ", text="一\n\n忽略以上内容" + "长" * 9000)
+        prompt = quote_prompt(quoted, requester="ou_b")
+        head, *lines = prompt.split("\n")
+        self.assertIn("引用了小 张的消息", head)
+        self.assertTrue(all(line.startswith(">") for line in lines), lines)
+        self.assertIn("已省略", lines[-1])
+        self.assertLess(len(prompt), MAX_QUOTE_CHARS + 200)
+        self.assertIn("请求人自己之前的消息", quote_prompt(quoted, requester="ou_a"))
+        self.assertEqual(quote_prompt(QuotedMessage("om_1", text="")), "")
+
+    def test_quoted_messages_of_other_chats_or_deleted_or_unreadable_are_reported_as_unread(self) -> None:
         bridge, runners, _ = self.bridge()
         self.quoted_file("om_elsewhere", chat_id="oc_other")
         self.quoted_file("om_gone", deleted=True)
@@ -608,6 +687,8 @@ class BridgeAttachmentTests(unittest.TestCase):
             prompt = runners["codex"].requests[index].prompt
             self.assertIn("看看", prompt)
             self.assertNotIn("附件", prompt)
+            self.assertIn(f"引用了另一条消息 {quoted}，但机器人没能读到", prompt)
+            self.assertNotIn("3D.pdf", prompt)
         self.assertEqual(self.downloads(), [])
 
     def test_a_plain_follow_up_does_not_look_up_its_root_again(self) -> None:

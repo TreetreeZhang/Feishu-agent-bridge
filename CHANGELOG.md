@@ -81,6 +81,11 @@
 
 ### Fixed
 
+- A request that quotes (replies to) a text message now carries that text. "分析一下这个文档" quoting a colleague's
+  message with the link reached the agent without the link, because only the quoted message's files were used. The
+  text is added after the request with its sender, every line prefixed with `> ` (same chat only, at most 8000
+  characters), and kept for `/retry` and a resumed run. When the quoted message cannot be read the agent is told so
+  instead of nothing. Plain follow-ups in a thread repeat nothing.
 - A request that quotes (replies to) a message with images or files gets those files too. Feishu sends a file and a
   question about it as two messages, and only the question @-mentions the bot, so the agent never saw the file; it
   now downloads the quoted message's attachments (same chat only, once per conversation), including for read-only

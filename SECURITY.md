@@ -28,6 +28,10 @@ share agent context; do not mix mutually untrusted users in one topic.
   `/no` are owner-only. Retrying a pending request requires its original sender and
   uses their current permissions. A retry is a new execution and can repeat partial
   side effects.
+- A request that quotes a message passes that message's text and files to the agent, whoever in the chat wrote it,
+  so an owner's writable run can read text from people who may not use the bot. It is labelled with its sender and
+  every line is prefixed with `> `, which marks it as quoted but does not stop prompt injection: read a message
+  before quoting it to the bot.
 - With `auto_bind`, a group the bot is added to is bound only when an owner added the
   bot or @-mentions it there. When anyone else adds it, nothing runs until an owner
   presses 开通 on a private card; meanwhile members' @ get at most a waiting notice.

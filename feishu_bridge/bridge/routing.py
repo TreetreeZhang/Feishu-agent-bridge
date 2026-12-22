@@ -121,6 +121,7 @@ class Routing(BridgeCore):
             owner=sender_id in self.config.write_senders,
             attachments=attachments,
             reply_to=str(event.get("reply_to") or ""),
+            reply_to_root=bool(event.get("reply_to")) and event.get("reply_to") == event.get("root_id"),
         )
 
     @staticmethod
