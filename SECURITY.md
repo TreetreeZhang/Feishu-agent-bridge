@@ -83,6 +83,10 @@ share agent context; do not mix mutually untrusted users in one topic.
   (directories 0700, sanitised names, size limits) and kept for 7 days. A run can
   read only its own topic's attachments plus, for owners, its outbox; read-only
   Claude runs stay confined to the repository and those directories.
+- Any admitted member can send up to 1 GB per attachment and 2 GB per message. Zips are
+  unpacked next to the download (at most 5000 files and 2 GB; links are left out, paths
+  cannot leave the directory, `.claude/` and agent instruction files are renamed). Nothing
+  from an attachment is executed by the bridge.
 - Only owner runs get an outbox. Files the agent puts there are posted to the topic
   after the answer; anything placed there is visible to every member of the group.
 - Card buttons carry no authority of their own: each click is checked against the

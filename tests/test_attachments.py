@@ -1,5 +1,6 @@
 """Inbound attachment parsing/downloads, the outbox upload, cleanup, and the capped lark-cli runner."""
 
+import io
 import json
 import os
 import subprocess
@@ -7,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+import zipfile
 from pathlib import Path
 
 from feishu_bridge.attachments import (
@@ -29,6 +31,7 @@ from feishu_bridge.attachments import (
     safe_name,
     safe_segment,
     short_error,
+    unpack_zip,
 )
 from feishu_bridge.runners.base import AgentError
 
@@ -90,6 +93,14 @@ class FakeLarkCli:
         if self.replies:
             return self.replies.pop(0)
         return ok({"message_id": f"om_reply_{len(self.calls)}"})
+
+
+def zip_bytes(files: dict[str, bytes], compression: int = zipfile.ZIP_DEFLATED) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression) as bundle:
+        for name, content in files.items():
+            bundle.writestr(name, content)
+    return buffer.getvalue()
 
 
 class ParseContentTests(unittest.TestCase):
@@ -221,7 +232,7 @@ class DownloadTests(unittest.TestCase):
         self.assertEqual(option(command, "--output"), "image")
         self.assertEqual(flag(command, "--as"), "bot")
         self.assertEqual(kwargs["cwd"], topic / "om_msg/1")
-        self.assertEqual(kwargs["max_bytes"], 50 * 1024 * 1024)
+        self.assertEqual(kwargs["max_bytes"], 1024 * 1024 * 1024)
         self.assertEqual(flag(self.fake.calls[1][0], "--type"), "file")
         self.assertEqual(option(self.fake.calls[1][0], "--output"), "周报.pdf")
         self.assertEqual(oct(topic.stat().st_mode & 0o777), "0o700")
@@ -267,7 +278,7 @@ class DownloadTests(unittest.TestCase):
 
         store.run = run
         (result,) = store.download("t", "om_m", [Attachment("file", "file_1", "huge.iso")])
-        self.assertEqual(result.error, "超过 50 MB，未下载")
+        self.assertEqual(result.error, "超过 1 GB，未下载")
 
     def test_saved_path_must_be_a_regular_file_in_the_directory(self) -> None:
         store = self.store()
@@ -295,11 +306,92 @@ class DownloadTests(unittest.TestCase):
         (result,) = store.download("t", "om_m", [Attachment("file", "file_1", "notes.txt")])
         self.assertEqual(result.path, store.topic_dir("t") / "om_m/1/notes.txt")
 
+    def test_a_zip_is_unpacked_next_to_the_download(self) -> None:
+        store = self.store()
+        self.fake.content = zip_bytes({"docs/README.md": b"hello"})
+        (result,) = store.download("t", "om_m", [Attachment("file", "file_1", "pack.ZIP")])
+        directory = store.topic_dir("t") / "om_m/1"
+        self.assertEqual((result.path, result.unpacked), (directory / "pack.ZIP", directory / "unpacked"))
+        self.assertEqual((directory / "unpacked/docs/README.md").read_bytes(), b"hello")
+
+    def test_a_broken_zip_is_still_delivered(self) -> None:
+        store = self.store()
+        (result,) = store.download("t", "om_m", [Attachment("file", "file_1", "pack.zip")])
+        self.assertIsNotNone(result.path)
+        self.assertIsNone(result.unpacked)
+        self.assertEqual(result.unpack_error, "不是完整的 zip 文件")
+
+    def test_only_a_delivered_attachment_counts_as_received(self) -> None:
+        store = self.store(max_inbound_bytes=3)
+        attachments = [Attachment("file", "file_1", "big.bin")]
+        self.assertIsNone(store.download("t", "om_m", attachments)[0].path)
+        self.assertFalse(store.has_received("t", "om_m"))
+        store.limits = Limits()
+        self.assertIsNotNone(store.download("t", "om_m", attachments)[0].path)
+        self.assertTrue(store.has_received("t", "om_m"))
+
     def test_no_attachments_creates_nothing(self) -> None:
         store = self.store()
         self.assertEqual(store.download("t", "om_m", []), [])
         self.assertFalse(self.root.exists())
         self.assertEqual(store.run_dirs("t"), ())
+
+
+class UnpackTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.archive = Path(self.tmp.name) / "a.zip"
+        self.target = Path(self.tmp.name) / "unpacked"
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def unpack(self, content: bytes, **limits) -> list[str]:
+        self.archive.write_bytes(content)
+        unpack_zip(self.archive, self.target, Limits(**limits))
+        return sorted(str(path.relative_to(self.target)) for path in self.target.rglob("*") if path.is_file())
+
+    def test_entries_stay_inside_and_agent_files_are_defused(self) -> None:
+        names = ["../../evil.txt", "/etc/abs.txt", "a\\b.txt", ".claude/settings.json", "sub/CLAUDE.md", "x/f", "x/.f"]
+        found = self.unpack(zip_bytes({name: b"x" for name in names}))
+        self.assertEqual(
+            found,
+            sorted(
+                ["_/_/evil.txt", "etc/abs.txt", "a/b.txt", "claude/settings.json", "sub/附件-CLAUDE.md", "x/f", "x/7-f"]
+            ),
+        )
+        self.assertEqual(sorted(path.name for path in Path(self.tmp.name).iterdir()), ["a.zip", "unpacked"])
+
+    def test_links_are_left_out(self) -> None:
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as bundle:
+            link = zipfile.ZipInfo("link")
+            link.external_attr = 0o120777 << 16
+            bundle.writestr(link, "/etc/passwd")
+            bundle.writestr("ok.txt", "x")
+        self.assertEqual(self.unpack(buffer.getvalue()), ["ok.txt"])
+
+    def test_gbk_names(self) -> None:
+        content = zip_bytes({"AAAA.txt": b"x"}).replace(b"AAAA", "报告".encode("gbk"))
+        self.assertEqual(self.unpack(content), ["报告.txt"])
+
+    def test_refusals_leave_nothing_behind(self) -> None:
+        two = zip_bytes({"a": b"x" * 10, "b": b"x" * 10})
+        locked = bytearray(zip_bytes({"a": b"x"}))
+        locked[locked.index(b"PK\x01\x02") + 8] |= 1
+        damaged = bytearray(zip_bytes({"a": b"x" * 10}, zipfile.ZIP_STORED))
+        damaged[damaged.index(b"xxxx")] = 0  # fails the CRC check
+        cases = [
+            (two, {"max_unpacked_files": 1}, "里面超过 1 个文件"),
+            (two, {"max_unpacked_bytes": 19}, "解压后超过"),
+            (bytes(locked), {}, "有密码"),
+            (zip_bytes({"a": b"x"}, zipfile.ZIP_LZMA), {}, "压缩格式不支持"),
+            (bytes(damaged), {}, "不是完整的 zip 文件"),
+        ]
+        for content, limits, reason in cases:
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                self.unpack(content, **limits)
+            self.assertFalse(self.target.exists())
 
 
 class OutboxTests(unittest.TestCase):
@@ -452,6 +544,17 @@ class PromptTests(unittest.TestCase):
         self.assertIn("- [附件2] 文件 周报.pdf：下载失败：File not in message", prompt)
         self.assertTrue(inbound_prompt("", downloads).startswith(ATTACHMENT_ONLY_TEXT))
         self.assertEqual(inbound_prompt("hi", []), "hi")
+        self.assertIn("附件已下载到本地", prompt)
+        nothing = inbound_prompt("看看", downloads[1:])
+        self.assertIn("附件没有下载成功", nothing)
+        self.assertNotIn("附件已下载到本地", nothing)
+
+    def test_inbound_prompt_says_where_a_zip_was_unpacked(self) -> None:
+        attachment = Attachment("file", "file_1", "a.zip")
+        unpacked = Downloaded(1, attachment, path=Path("/s/1/a.zip"), unpacked=Path("/s/1/unpacked"))
+        self.assertIn("/s/1/a.zip（已解压到 /s/1/unpacked；", inbound_prompt("看看", [unpacked]))
+        refused = Downloaded(1, attachment, path=Path("/s/1/a.zip"), unpack_error="有密码")
+        self.assertIn("/s/1/a.zip（没有解压：有密码）", inbound_prompt("看看", [refused]))
 
     def test_outbox_prompt(self) -> None:
         prompt = outbox_prompt(Path("/s/outbox/om_1"))

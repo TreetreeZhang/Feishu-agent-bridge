@@ -71,6 +71,9 @@
 
 ### Changed
 
+- Attachments may be up to 1 GB each and 2 GB per message (were 50 MB and 100 MB), with 15 minutes to download, and
+  zips are unpacked next to the download. A read-only member asking about a 319 MB zip got "未下载": the bridge had
+  skipped it, and a read-only agent has no shell to download or unzip it itself.
 - Answer, result, decided-approval and 常用功能 cards can be forwarded. Forwarding was off for every card, so recipients
   only saw 不支持查看. A forwarded copy shows the card as it was, with buttons that do not call back. A run's status
   card and a pending approval stay unforwardable: Feishu fixes forwarding when a message is sent, and a later update
@@ -81,6 +84,8 @@
 
 ### Fixed
 
+- Quoting a message again retries its attachments when none of them could be downloaded; the empty directory left by
+  the failure counted as received. A request none of whose attachments arrived no longer says they were downloaded.
 - A request that quotes (replies to) a text message now carries that text. "分析一下这个文档" quoting a colleague's
   message with the link reached the agent without the link, because only the quoted message's files were used. The
   text is added after the request with its sender, every line prefixed with `> ` (same chat only, at most 8000

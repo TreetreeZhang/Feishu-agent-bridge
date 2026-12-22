@@ -11,8 +11,9 @@ open.feishu.cn docs for 获取消息中的资源文件 / 上传图片 / 上传�
 - `im +messages-resources-download --message-id om_ --file-key K --type image|file --output REL` works as the
   bot; REL must stay inside the cwd (absolute paths, `..` and escaping symlinks are rejected); an extension
   from Content-Disposition/Content-Type is appended when REL has none; output `data.saved_path`/`size_bytes`.
-  It writes `.REL.*.tmp` next to the target, then renames. lark-cli has no size limit; the API serves < 100 MB,
-  refuses restricted (保密) chats (234038) and merge_forward/card messages (234043); stickers are not served.
+  It writes `.REL.*.tmp` next to the target, then renames. lark-cli has no size limit and larger files work too
+  (a 319 MB zip took 61 s as the bot, although the API docs say < 100 MB); the API refuses restricted (保密) chats
+  (234038) and merge_forward/card messages (234043); stickers are not served.
 - `im +messages-reply --image|--file V`: V starting with `img_`/`file_` is used as an existing key and
   `http(s)://` as a URL, anything else is a cwd-relative path (absolute paths and symlinks leaving the cwd are
   rejected). Local files are therefore passed as `./name`. Limits: lark-cli refuses images over 5 MB (API 10 MB;
@@ -28,11 +29,14 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 import threading
 import time
 import unicodedata
+import zipfile
+import zlib
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -72,13 +76,15 @@ Runner = Callable[..., "subprocess.CompletedProcess[str]"]
 @dataclass(frozen=True)
 class Limits:
     max_inbound_files: int = 10  # per message
-    max_inbound_bytes: int = 50 * MB  # per attachment
-    max_inbound_total: int = 100 * MB  # per message
+    max_inbound_bytes: int = 1024 * MB  # per attachment
+    max_inbound_total: int = 2048 * MB  # per message
+    max_unpacked_files: int = 5000  # per zip
+    max_unpacked_bytes: int = 2048 * MB  # per zip
     max_outbound_files: int = 10  # per run
     max_image_bytes: int = 5 * MB  # lark-cli --image limit; larger images go out as files
     max_file_bytes: int = 30 * MB  # Feishu file upload limit
     keep_seconds: float = 7 * 86400  # attachment and leftover outbox directories
-    download_timeout: float = 300.0
+    download_timeout: float = 900.0
     upload_timeout: float = 300.0
     lookup_timeout: float = 30.0  # reading a quoted message
 
@@ -120,6 +126,8 @@ class Downloaded:
     path: Path | None = None  # None when the download failed or was skipped
     size: int = 0
     error: str = ""
+    unpacked: Path | None = None  # where a zip's contents are
+    unpack_error: str = ""  # why a zip was not unpacked
     quoted: bool = False  # from the message the request quotes (no placeholder in the request text)
 
 
@@ -230,6 +238,8 @@ def is_missing_scope(exc: BaseException) -> bool:
 
 
 def format_size(size: int) -> str:
+    if size >= 1024 * MB:
+        return f"{size / (1024 * MB):g} GB"
     return f"{size / MB:g} MB" if size >= MB else f"{max(1, round(size / 1024))} KB"
 
 
@@ -252,6 +262,55 @@ def safe_name(name: str, fallback: str) -> str:
         stem = stem.encode("utf-8")[:budget].decode("utf-8", errors="ignore").rstrip(". ")
         name = stem + ext if stem else ""
     return name or fallback
+
+
+def _zip_entry_name(info: zipfile.ZipInfo) -> str:
+    """The entry's name; zipfile reads names without the UTF-8 flag as cp437, but Chinese Windows writes GBK."""
+    if info.flag_bits & 0x800:
+        return info.filename
+    for encoding in ("utf-8", "gbk"):
+        try:
+            return info.filename.encode("cp437").decode(encoding)
+        except UnicodeError:
+            continue
+    return info.filename
+
+
+def unpack_zip(archive: Path, target: Path, limits: Limits) -> None:
+    """Extract `archive` into `target`, for agents that cannot run unzip (read-only runs).
+
+    The zip is untrusted: every path component goes through safe_name(), links are left out, and the declared
+    sizes are checked first (zipfile never reads an entry beyond its declared size). Raises ValueError with the
+    reason, leaving no `target`.
+    """
+    try:
+        with zipfile.ZipFile(archive) as bundle:
+            entries = [info for info in bundle.infolist() if not info.is_dir()]
+            if len(entries) > limits.max_unpacked_files:
+                raise ValueError(f"里面超过 {limits.max_unpacked_files} 个文件")
+            if sum(info.file_size for info in entries) > limits.max_unpacked_bytes:
+                raise ValueError(f"解压后超过 {format_size(limits.max_unpacked_bytes)}")
+            if any(info.flag_bits & 0x1 for info in entries):
+                raise ValueError("有密码")
+            # The other methods can expand a small read into gigabytes of memory.
+            if any(info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED) for info in entries):
+                raise ValueError("压缩格式不支持")
+            target.mkdir(mode=0o700)
+            for index, info in enumerate(entries, start=1):
+                if stat.S_ISLNK(info.external_attr >> 16):
+                    continue
+                parts = [part for part in _zip_entry_name(info).replace("\\", "/").split("/") if part]
+                path = target.joinpath(*(safe_name(part, "_") for part in parts or ["_"]))
+                path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                if path.exists():  # two names that became the same one
+                    path = path.with_name(f"{index}-{path.name}")
+                with bundle.open(info) as source, open(path, "xb") as out:
+                    shutil.copyfileobj(source, out, MB)
+    except (zipfile.BadZipFile, zlib.error, EOFError, OSError, RuntimeError, ValueError) as exc:
+        shutil.rmtree(target, ignore_errors=True)
+        if isinstance(exc, zipfile.BadZipFile):
+            raise ValueError("不是完整的 zip 文件") from exc
+        raise ValueError(short_error(exc)) from exc
 
 
 def safe_segment(value: str) -> str:
@@ -431,8 +490,11 @@ class AttachmentStore:
         return inbound_prompt(text, downloads)
 
     def has_received(self, topic: str, message_id: str) -> bool:
-        """Whether this topic already downloaded the message's attachments (they are kept `keep_seconds`)."""
-        return (self.topic_dir(topic) / safe_segment(message_id)).is_dir()
+        """Whether this topic already downloaded the message's attachments (they are kept `keep_seconds`).
+
+        A failed download leaves the message's directory empty: quoting the message again then retries it.
+        """
+        return bool(_subdirs(self.topic_dir(topic) / safe_segment(message_id)))
 
     def quoted_message(self, chat_id: str, message_id: str) -> QuotedMessage:
         """The message a request quotes, with `readable` False when it cannot be read.
@@ -522,7 +584,15 @@ class AttachmentStore:
             LOGGER.warning("attachment %s of %s failed to download: %s", index, message_id, exc)
             error = f"下载失败：{short_error(exc)}"
         else:
-            return Downloaded(index, attachment, path=path, size=size)
+            unpacked, unpack_error = None, ""
+            if path.suffix.lower() == ".zip":
+                try:
+                    unpack_zip(path, directory / "unpacked", self.limits)
+                    unpacked = directory / "unpacked"
+                except ValueError as exc:
+                    LOGGER.warning("attachment %s of %s was not unpacked: %s", index, message_id, exc)
+                    unpack_error = str(exc)
+            return Downloaded(index, attachment, path=path, size=size, unpacked=unpacked, unpack_error=unpack_error)
         shutil.rmtree(directory, ignore_errors=True)
         return Downloaded(index, attachment, error=error)
 
@@ -709,9 +779,16 @@ def inbound_prompt(text: str, downloads: Sequence[Downloaded]) -> str:
         if item.attachment.name:
             label += f" {item.attachment.name}"
         where = str(item.path) if item.path is not None else item.error
+        if item.unpacked is not None:
+            where += f"（已解压到 {item.unpacked}；隐藏文件去掉了开头的点，CLAUDE.md、AGENTS.md 加了“附件-”前缀）"
+        elif item.unpack_error:
+            where += f"（没有解压：{item.unpack_error}）"
         lines.append(f"- [附件{item.index}] {label}：{where}")
     body = text.strip() or ATTACHMENT_ONLY_TEXT
-    hint = "附件已下载到本地（图片可用读取文件的工具直接查看）："
+    if any(item.path is not None for item in downloads):
+        hint = "附件已下载到本地（图片可用读取文件的工具直接查看）："
+    else:
+        hint = "附件没有下载成功，本地没有这些文件："
     return f"{body}\n\n{hint}\n" + "\n".join(lines)
 
 
