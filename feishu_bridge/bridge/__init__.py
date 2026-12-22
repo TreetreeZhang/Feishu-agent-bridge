@@ -2,8 +2,8 @@
 
 `Bridge` combines the mixins of this package: routing (which messages), control (fast-path commands),
 topic_commands (queued commands), runs (agent runs), resume (continuing runs a restart interrupted),
-approvals (approval requests), profiles (profiles and access), all built on core (shared state); prompts holds
-the agent prompt text.
+approvals (approval requests), profiles (profiles and access), groups (binding groups the bot is added to), all
+built on core (shared state); prompts holds the agent prompt text.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ from feishu_bridge.bridge.approvals import ApprovalRelay
 from feishu_bridge.bridge.buttons import CardButtons
 from feishu_bridge.bridge.control import ControlCommands
 from feishu_bridge.bridge.core import MESSAGE_STATUS, BridgeCore, Incoming, RunningTask
+from feishu_bridge.bridge.groups import GroupJoins
 from feishu_bridge.bridge.profiles import Profiles
 from feishu_bridge.bridge.prompts import HANDOFF_PROMPT
 from feishu_bridge.bridge.resume import Resumption
@@ -36,16 +37,20 @@ QUEUED_NOTICE = "⏳ 已排队（前面还有 {ahead} 个），当前任务完�
 QUEUED_REACTION = "OneSecond"  # "稍等" on a message that waits for the topic's running task
 
 
-class Bridge(Routing, ControlCommands, TopicCommands, AgentRuns, Resumption, ApprovalRelay, CardButtons, Profiles):
+class Bridge(
+    Routing, ControlCommands, TopicCommands, AgentRuns, Resumption, ApprovalRelay, CardButtons, Profiles, GroupJoins
+):
     """Routes topic messages to agent sessions; the queued path lives here, everything else in the mixins.
 
     The event dispatcher calls accepts / is_control, then handle_control (fast path) or handle_event
     (queued per topic), plus notify_queued, queue_depth and cancel_all; at startup resume_interrupted;
-    handle_card_action for button clicks.
+    handle_card_action for button clicks; handle_group_event when the bot is added to or removed from a group.
     """
 
     def handle_event(self, event: dict[str, Any]) -> None:
         incoming = self._incoming(event)
+        if incoming is None and self._join_request(event):
+            incoming = self._join_from_message(event)  # an owner's @ binds the group; others ask the owners
         if incoming is None:
             return
         if self._is_control(incoming):

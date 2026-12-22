@@ -47,6 +47,20 @@ class PendingRequest:
 
 
 @dataclass(frozen=True)
+class GroupJoin:
+    """A group the bot was added to (auto_bind): whether it is bound, and the folder it had."""
+
+    chat_id: str
+    name: str
+    operator_id: str  # who added the bot, or asked for it with an @
+    external: bool
+    status: str  # pending (owners asked) | ignored | bound | left (the bot was removed)
+    cards: tuple[str, ...]  # the owners' 开通/忽略 cards (message ids), updated when it is decided
+    folder: str  # the folder it was bound to; kept after it leaves, so binding it again reuses it
+    options: dict  # that binding's other folders[] options (allowed_senders, ...), restored with the folder
+
+
+@dataclass(frozen=True)
 class RunRecord:
     """An agent run in the run journal: written when the run starts, deleted when it ends.
 
@@ -189,6 +203,17 @@ class Store:
                     alias_key TEXT PRIMARY KEY,
                     session_key TEXT NOT NULL,
                     created_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS group_joins (
+                    chat_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL DEFAULT '',
+                    operator_id TEXT NOT NULL DEFAULT '',
+                    external INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL,
+                    cards TEXT NOT NULL DEFAULT '[]',
+                    folder TEXT NOT NULL DEFAULT '',
+                    options TEXT NOT NULL DEFAULT '{}',
+                    updated_at REAL NOT NULL
                 );
                 """
             )
@@ -427,6 +452,64 @@ class Store:
             query = "SELECT session_key FROM session_aliases WHERE alias_key = ?"
             row = self.db.execute(query, (alias_key,)).fetchone()
         return str(row[0]) if row is not None else None
+
+    def group_join(self, chat_id: str) -> GroupJoin | None:
+        with self.lock:
+            row = self.db.execute("SELECT * FROM group_joins WHERE chat_id = ?", (chat_id,)).fetchone()
+        if row is None:
+            return None
+        return GroupJoin(
+            chat_id=row["chat_id"],
+            name=row["name"],
+            operator_id=row["operator_id"],
+            external=bool(row["external"]),
+            status=row["status"],
+            cards=tuple(json.loads(row["cards"] or "[]")),
+            folder=row["folder"],
+            options=json.loads(row["options"] or "{}"),
+        )
+
+    def ask_join(self, chat_id: str, name: str, operator_id: str, external: bool, *, again: bool) -> bool:
+        """Note that owners are asked to bind `chat_id`; False when they need not be (asked already, or settled).
+
+        An @ in the group (`again` false) asks only for a group never asked about or that the bot had left;
+        the bot being added again (`again` true) asks unless a question is still open.
+        """
+        with self.lock, self.db:
+            row = self.db.execute("SELECT status FROM group_joins WHERE chat_id = ?", (chat_id,)).fetchone()
+            if row is not None and (row["status"] == "pending" or (not again and row["status"] != "left")):
+                return False
+            self.db.execute(
+                """
+                INSERT INTO group_joins(chat_id, name, operator_id, external, status, cards, updated_at)
+                VALUES (?, ?, ?, ?, 'pending', '[]', ?)
+                ON CONFLICT(chat_id) DO UPDATE SET name=excluded.name, operator_id=excluded.operator_id,
+                    external=excluded.external, status='pending', cards='[]', updated_at=excluded.updated_at
+                """,
+                (chat_id, name, operator_id, int(external), time.time()),
+            )
+        return True
+
+    def set_join_cards(self, chat_id: str, cards: list[str]) -> None:
+        with self.lock, self.db:
+            self.db.execute("UPDATE group_joins SET cards = ? WHERE chat_id = ?", (json.dumps(cards), chat_id))
+
+    def settle_join(
+        self, chat_id: str, status: str, *, folder: str = "", options: dict | None = None, name: str = ""
+    ) -> None:
+        """Record a group's state (bound, ignored, left); `folder` (with its `options`) and `name` replace the
+        remembered ones when given."""
+        with self.lock, self.db:
+            self.db.execute(
+                """
+                INSERT INTO group_joins(chat_id, name, status, folder, options, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(chat_id) DO UPDATE SET status=excluded.status, updated_at=excluded.updated_at,
+                    folder=CASE WHEN excluded.folder != '' THEN excluded.folder ELSE group_joins.folder END,
+                    options=CASE WHEN excluded.folder != '' THEN excluded.options ELSE group_joins.options END,
+                    name=CASE WHEN excluded.name != '' THEN excluded.name ELSE group_joins.name END
+                """,
+                (chat_id, name, status, folder, json.dumps(options or {}, ensure_ascii=False), time.time()),
+            )
 
     def remember_direct_chat(self, chat_id: str, sender_id: str) -> None:
         """An owner's private chat with the bot, so clicks, resumes and syncs there (no chat type) find it."""

@@ -464,6 +464,15 @@ def command_check(args: argparse.Namespace, env: Env) -> int:
         checks.ok(f"私聊：开启，主人私聊机器人的任务在 {config.direct_path} 运行，其他人的私聊不处理")
     else:
         checks.warn(f"私聊：已配置 {config.direct_path}，但没有主人，所以没人能用")
+    if config.auto_bind is None:
+        checks.info('自动接入群：关闭（配置 "auto_bind": {} 后，机器人被拉进群就自动绑定一个新目录）')
+    elif config.write_senders or owner:
+        checks.ok(
+            f"自动接入群：开启，主人拉机器人进群即绑定 {config.auto_bind.root} 下的新目录；"
+            "其他人拉的先私聊主人确认；机器人被移出群时解除绑定（目录保留）"
+        )
+    else:
+        checks.warn("自动接入群：已开启，但没有主人，所以没人能确认新群")
     if config.agent_memory_max is None:
         checks.info('每次运行内存上限：未设置（配置 "agent_memory_max": "60%" 后，超出上限只影响那一次运行）')
     elif env.which("systemd-run"):

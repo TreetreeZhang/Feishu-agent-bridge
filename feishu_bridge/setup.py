@@ -49,17 +49,51 @@ def duplicate_folder(folders: list, folder: Path, chat_id: str) -> str:
     return ""
 
 
-def append_folder(config_path: Path, folder: Path, chat_id: str, *, home: Path | None = None) -> dict:
-    """Append {"path", "chat_id"} to an existing config file; returns the entry written."""
+def append_folder(
+    config_path: Path, folder: Path, chat_id: str, *, home: Path | None = None, options: dict | None = None
+) -> dict:
+    """Append {"path", "chat_id", **options} to an existing config file; returns the entry written."""
     raw = json.loads(config_path.read_text(encoding="utf-8"))
     folders = raw.get("folders") or []
     problem = duplicate_folder(folders, folder, chat_id)
     if problem:
         raise SetupError(problem)
-    entry = {"path": display_path(folder, home or Path.home()), "chat_id": chat_id}
+    entry = {"path": display_path(folder, home or Path.home()), "chat_id": chat_id, **(options or {})}
     raw["folders"] = [*folders, entry]
     write_config(config_path, raw)
     return entry
+
+
+def remove_folder(config_path: Path, chat_id: str) -> dict | None:
+    """Drop the folders[] entry of `chat_id` from the config file; returns it, or None when there was none.
+
+    The folder itself stays on disk. The last entry cannot go: a config needs at least one folder.
+    """
+    raw = json.loads(config_path.read_text(encoding="utf-8"))
+    folders = raw.get("folders") or []
+    kept = [item for item in folders if not (isinstance(item, dict) and item.get("chat_id") == chat_id)]
+    if len(kept) == len(folders):
+        return None
+    if not kept:
+        raise SetupError("这是配置里唯一的文件夹，不能移除（配置至少需要一个文件夹）")
+    raw["folders"] = kept
+    write_config(config_path, raw)
+    return next(item for item in folders if isinstance(item, dict) and item.get("chat_id") == chat_id)
+
+
+def update_folder(config_path: Path, chat_id: str, changes: dict) -> dict:
+    """Set keys of the folders[] entry of `chat_id` in the config file (a None value removes the key)."""
+    raw = json.loads(config_path.read_text(encoding="utf-8"))
+    for item in raw.get("folders") or []:
+        if isinstance(item, dict) and item.get("chat_id") == chat_id:
+            for key, value in changes.items():
+                if value is None:
+                    item.pop(key, None)
+                else:
+                    item[key] = value
+            write_config(config_path, raw)
+            return item
+    raise SetupError(f"配置里没有群 {chat_id}")
 
 
 def source_root() -> Path | None:

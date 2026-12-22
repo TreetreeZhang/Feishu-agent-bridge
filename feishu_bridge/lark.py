@@ -262,19 +262,35 @@ class SubprocessLark:
         self._run(["im", "+messages-edit", "--message-id", message_id, f"--markdown={prepare_markdown(text)}"])
 
     def send(self, chat_id: str, text: str, idempotency_key: str) -> str:
-        """Post a new Markdown message to a chat (not a reply); returns its message_id."""
+        """Post a new Markdown message to a chat, or privately to a user (an ou_ id); returns its message_id."""
         data = self._run(
             [
                 "im",
                 "+messages-send",
-                "--chat-id",
-                chat_id,
+                *_receiver(chat_id),
                 "--idempotency-key",
                 _short_key(idempotency_key),
                 f"--markdown={prepare_markdown(text)}",
             ]
         )
         return str(data.get("message_id") or "")
+
+    def send_card(self, chat_id: str, card: dict[str, Any], idempotency_key: str) -> str:
+        """Post an interactive card as a new message to a chat, or privately to a user (an ou_ id)."""
+        args = [
+            "im",
+            "+messages-send",
+            *_receiver(chat_id),
+            "--idempotency-key",
+            _short_key(idempotency_key),
+            "--msg-type",
+            "interactive",
+            f"--content={_card_json(card)}",
+        ]
+        data = self._run(args)
+        if not data.get("message_id"):
+            raise LarkError("Lark card message did not include a message_id")
+        return str(data["message_id"])
 
     def reply_card(self, message_id: str, card: dict[str, Any], idempotency_key: str) -> str:
         """Reply in thread with an interactive card (Card JSON 2.0); returns the card's message_id."""
@@ -333,6 +349,11 @@ class SubprocessLark:
                 json.dumps({"message_id": message_id, "reaction_id": reaction_id}),
             ]
         )
+
+
+def _receiver(chat_id: str) -> list[str]:
+    """+messages-send target: a user's open_id (a private message from the bot) or a chat."""
+    return ["--user-id", chat_id] if chat_id.startswith("ou_") else ["--chat-id", chat_id]
 
 
 def _card_json(card: dict[str, Any]) -> str:

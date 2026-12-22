@@ -1,6 +1,7 @@
 """Which Feishu events the bridge handles and how they are routed.
 
 Group messages: the bot is mentioned (or it is a reply in a topic it works in), the chat is bound, the sender allowed.
+With `auto_bind`, an @ in a group that is not bound is taken too: it binds the group or asks the owners (groups.py).
 Private chats with the bot (chat_type "p2p"): from an owner, when `direct_messages` is set; no mention needed.
 """
 
@@ -133,8 +134,19 @@ class Routing(BridgeCore):
         return command is not None and command[0] in CONTROL_COMMANDS
 
     def accepts(self, event: dict[str, Any]) -> bool:
-        """True when the bot is mentioned in a bound chat by an allowed sender (no side effects)."""
-        return self._incoming(event) is not None
+        """True when the bot is mentioned in a bound chat by an allowed sender, or would bind one (no side effects)."""
+        return self._incoming(event) is not None or self._join_request(event)
+
+    def _join_request(self, event: dict[str, Any]) -> bool:
+        """An @ of the bot in a group that is not bound, while auto_bind is on (no side effects)."""
+        if self.config.auto_bind is None or event.get("chat_type") == "p2p" or event.get("sender_type") == "bot":
+            return False
+        if event.get("type") not in {None, "im.message.receive_v1"}:
+            return False
+        chat_id = str(event.get("chat_id") or "")
+        if not chat_id or not event.get("sender_id") or not (event.get("message_id") or event.get("id")):
+            return False
+        return self.binding_for(chat_id) is None and self.bot_mentioned(event)
 
     def is_control(self, event: dict[str, Any]) -> bool:
         """True for accepted fast-path commands: /help /status /stop /ok /no and aliases."""

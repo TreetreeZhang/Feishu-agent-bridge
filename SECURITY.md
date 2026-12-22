@@ -28,6 +28,15 @@ share agent context; do not mix mutually untrusted users in one topic.
   `/no` are owner-only. Retrying a pending request requires its original sender and
   uses their current permissions. A retry is a new execution and can repeat partial
   side effects.
+- With `auto_bind`, a group the bot is added to is bound only when an owner added the
+  bot or @-mentions it there. When anyone else adds it, nothing runs until an owner
+  presses 开通 on a private card; meanwhile members' @ get at most a waiting notice.
+  A new group's members run read-only in a new, empty folder, plus what
+  `auto_bind.folder` grants (its options go into the group's folders[] entry
+  verbatim, so `writers` or `member_docs` there apply to every such group). 开通,
+  忽略 and the group card's buttons (owners only / all members / unbind) are
+  owner-only. These actions rewrite the config file. Removing the bot unbinds the
+  group; its folder stays on disk.
 
 ## Execution modes
 

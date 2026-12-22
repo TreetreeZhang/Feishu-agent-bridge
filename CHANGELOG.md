@@ -4,6 +4,16 @@
 
 ### Added
 
+- `auto_bind`: groups the bot is added to bind themselves. When an owner adds the bot, or @-mentions it in a group
+  that is not bound (which also covers an addition the bridge missed), the group gets a new folder under
+  `auto_bind.root` (default `~/bridge-workspaces`), named after the ASCII words of the group's name, with the
+  folders[] options of `auto_bind.folder`. The config file is rewritten and re-read at once, and a 👋 card in the group
+  shows the folder and who may ask, with owner-only buttons to switch between owners only and all members, or to
+  unbind. When anyone else adds the bot, each owner gets a private 开通/忽略 card and the group is told it waits;
+  after 忽略 members' @ stay unanswered, while an owner's @ still binds it. When the bot is removed from a group, the
+  binding goes; the folder stays and, with the binding's options, is used again if the group comes back. Needs the
+  `im.chat.member.bot.added_v1` and `im.chat.member.bot.deleted_v1` events (long connection) and
+  `im:chat.members:bot_access`; `feishu-bridge check` shows whether it is on.
 - `feishu-bridge dashboard`: creates a Feishu Base as the lark-cli user and saves it in the config (`dashboard`); a
   running bridge then mirrors every topic and every finished run into it, a few seconds after a run starts or ends
   and every ten minutes. The 话题 table has a row per topic (status, project, latest request, who asked, agent and

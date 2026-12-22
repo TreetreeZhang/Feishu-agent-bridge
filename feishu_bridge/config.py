@@ -58,11 +58,14 @@ KNOWN_KEYS = frozenset(
         "claude_projects_dir",
         "sync_poll_seconds",
         "direct_messages",
+        "auto_bind",
     }
 )
 FOLDER_KEYS = frozenset({"path", "chat_id", "allowed_senders", "approvals", "writers"})
 DIRECT_KEYS = frozenset({"path"})
 DASHBOARD_KEYS = frozenset({"base_token", "topics_table", "runs_table", "url"})
+AUTO_BIND_KEYS = frozenset({"root", "folder"})
+DEFAULT_AUTO_BIND_ROOT = "~/bridge-workspaces"
 
 
 @dataclass(frozen=True)
@@ -100,6 +103,17 @@ class DashboardTarget:
 
 
 @dataclass(frozen=True)
+class AutoBind:
+    """Groups the bot is added to bind themselves (`"auto_bind"`): a new folder under `root` each.
+
+    `folder` holds the other folders[] options their entries get, e.g. (("member_docs", True),).
+    """
+
+    root: Path
+    folder: tuple[tuple[str, Any], ...] = ()
+
+
+@dataclass(frozen=True)
 class BridgeConfig:
     lark_cli: str
     codex_cli: str
@@ -133,6 +147,8 @@ class BridgeConfig:
     # Flag a topic in the lark-cli user's Feishu 标记 list when a run they started ends; their next message clears it.
     flag_topics: bool = False
     dashboard: DashboardTarget | None = None  # None: no Base mirror
+    # Bind groups the bot is added to (by an owner, or another member once an owner agrees); None: off.
+    auto_bind: AutoBind | None = None
 
     def profile(self, name: str) -> AgentProfile:
         for profile in self.profiles:
@@ -281,6 +297,34 @@ def _parse_direct(raw: dict) -> Path | None:
     return folder
 
 
+def _parse_auto_bind(raw: dict) -> AutoBind | None:
+    """`"auto_bind": {"root": "~/bridge-workspaces", "folder": {...}}` (or true for the defaults); None when off."""
+    value = raw.get("auto_bind")
+    if value is None or value is False:
+        return None
+    if value is True:
+        value = {}
+    if not isinstance(value, dict):
+        raise ValueError('auto_bind 必须是对象，例如 {"root": "~/bridge-workspaces"}')
+    root = value.get("root", DEFAULT_AUTO_BIND_ROOT)
+    if not isinstance(root, str) or not root.strip():
+        raise ValueError("auto_bind.root 必须是目录路径：新群的工作目录建在它下面")
+    root_path = _expand_path(root.strip())
+    if root_path.exists() and not root_path.is_dir():
+        raise ValueError(f"auto_bind.root 不是目录：{root_path}")
+    folder = {} if value.get("folder") is None else value["folder"]
+    if not isinstance(folder, dict):
+        raise ValueError('auto_bind.folder 必须是对象：新群 folders[] 条目的其他字段，例如 {"member_docs": true}')
+    if {"path", "chat_id"} & folder.keys():
+        raise ValueError("auto_bind.folder 不能写 path 或 chat_id：它们由新群决定")
+    # The same checks as a folders[] entry (id lists, profile names, ...), on a stand-in entry.
+    try:
+        _parse_bindings({**raw, "folders": [{**folder, "path": "/", "chat_id": "oc_auto_bind"}]})
+    except ValueError as exc:
+        raise ValueError(str(exc).replace("folders[0]", "auto_bind.folder")) from None
+    return AutoBind(root_path, tuple(folder.items()))
+
+
 def _parse_dashboard(raw: dict) -> DashboardTarget | None:
     """`"dashboard": {"base_token", "topics_table", "runs_table"}`, as `feishu-bridge dashboard` writes it."""
     value = raw.get("dashboard")
@@ -355,6 +399,12 @@ def unknown_keys(raw: dict) -> list[str]:
     dashboard = raw.get("dashboard")
     if isinstance(dashboard, dict):
         unknown.extend(f"dashboard.{key}" for key in dashboard if key not in DASHBOARD_KEYS)
+    auto_bind = raw.get("auto_bind")
+    if isinstance(auto_bind, dict):
+        unknown.extend(f"auto_bind.{key}" for key in auto_bind if key not in AUTO_BIND_KEYS)
+        folder = auto_bind.get("folder")
+        if isinstance(folder, dict):
+            unknown.extend(f"auto_bind.folder.{key}" for key in folder if key not in FOLDER_KEYS)
     return unknown
 
 
@@ -449,4 +499,5 @@ def load_config(
         agent_memory_max=_parse_memory_max(raw),
         flag_topics=_optional_bool(raw.get("flag_topics"), "flag_topics") or False,
         dashboard=_parse_dashboard(raw),
+        auto_bind=_parse_auto_bind(raw),
     )

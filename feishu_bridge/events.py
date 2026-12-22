@@ -1,8 +1,9 @@
 """Event consumption from lark-cli and concurrent dispatch.
 
-Two `lark-cli event consume` subprocesses run side by side, each restarted with backoff: the message
-consumer (`config.event_key`, normally im.message.receive_v1) and, when the bridge handles card clicks,
-a `card.action.trigger` consumer. lark-cli takes one EventKey per process; all consumers of an app attach
+`lark-cli event consume` subprocesses run side by side, each restarted with backoff: the message
+consumer (`config.event_key`, normally im.message.receive_v1), when the bridge handles card clicks a
+`card.action.trigger` consumer, and with `auto_bind` one each for the bot being added to and removed from
+a group. lark-cli takes one EventKey per process; all consumers of an app attach
 to one local bus daemon that holds the app's single WebSocket connection. Runs must be bounded
 (`--timeout`): an unbounded consume exits as soon as its stdin is closed.
 """
@@ -38,6 +39,13 @@ MAX_RESTART_DELAY = 60.0
 # this often, so buttons start working without a restart once the owner enables it.
 CARD_UNAVAILABLE_RETRY_SECONDS = 600.0
 READY_MARKER = "[event] ready"  # lark-cli's stderr line once the consumer is subscribed
+BOT_ADDED = "im.chat.member.bot.added_v1"
+BOT_REMOVED = "im.chat.member.bot.deleted_v1"
+CARD_HINT = "Enable the card.action.trigger callback (long connection) in the Feishu developer console"
+GROUP_HINT = (
+    f"Subscribe to {BOT_ADDED} and {BOT_REMOVED} (long connection) in the Feishu developer console "
+    "and grant im:chat.members:bot_access"
+)
 CONFIG_EXIT_CODES = frozenset({2, 3})  # validation (e.g. failed_precondition) / auth failure
 
 
@@ -184,6 +192,12 @@ class EventDispatcher:
             self._enqueue(action.key, action)
         else:
             self._spawn(handler, action)
+
+    def submit_group_event(self, kind: str, event: dict[str, Any]) -> None:
+        """The bot was added to or removed from a group: `bridge.handle_group_event(kind, event)`, off the queues."""
+        handler = getattr(self.bridge, "handle_group_event", None)
+        if handler is not None:
+            self._spawn(handler, kind, event)
 
     def submit_job(self, key: str, job: Callable[[], None]) -> None:
         """Queue internal work (continuing an interrupted run) in a topic's FIFO, like a message of that topic.
@@ -334,8 +348,12 @@ class _Consumer:
     command: list[str]
     submit: Callable[[dict[str, Any]], None]
     report_missing: bool = True  # log a missing lark-cli at ERROR (only one consumer needs to)
-    callbacks: CardCallbacks | None = None  # card consumer: whether clicks can reach the bridge
+    # Consumers the app may not be set up for (card clicks, group membership): whether they run. A refused
+    # start turns `feature` off, logs `hint` and retries slowly instead of restarting in a loop.
+    callbacks: CardCallbacks | None = None
     process: subprocess.Popen | None = None
+    feature: str = "card buttons are off"
+    hint: str = CARD_HINT
 
 
 def _run_consumer(consumer: _Consumer, config: BridgeConfig, stop: threading.Event) -> None:
@@ -381,10 +399,11 @@ def _run_consumer(consumer: _Consumer, config: BridgeConfig, stop: threading.Eve
             consumer.callbacks.mark_unavailable(detail)
             log = LOGGER.debug if detail == refusal_reported else LOGGER.warning
             log(
-                "card buttons are off: lark-cli refused %s (%s). Enable the card.action.trigger callback "
-                "(long connection) in the Feishu developer console; checking again in %.0fs",
-                CARD_EVENT_TYPE,
+                "%s: lark-cli refused %s (%s). %s; checking again in %.0fs",
+                consumer.feature,
+                consumer.command[3],
                 detail,
+                consumer.hint,
                 CARD_UNAVAILABLE_RETRY_SECONDS,
             )
             refusal_reported = detail
@@ -431,6 +450,19 @@ def consume_events(config: BridgeConfig, bridge: Bridge, stop: threading.Event |
                 callbacks=callbacks,
             )
         )
+    if callable(getattr(bridge, "handle_group_event", None)) and config.auto_bind is not None:
+        for key, what in ((BOT_ADDED, "added"), (BOT_REMOVED, "removed")):
+            consumers.append(
+                _Consumer(
+                    f"group consumer (bot {what})",
+                    [*consume, key, "--as", "bot", "--timeout", config.event_timeout],
+                    lambda event, kind=key: dispatcher.submit_group_event(kind, event),
+                    report_missing=False,
+                    callbacks=CardCallbacks(),
+                    feature="binding groups the bot is added to is off",
+                    hint=GROUP_HINT,
+                )
+            )
 
     def request_stop(_signum: int = 0, _frame: Any = None) -> None:
         stop.set()

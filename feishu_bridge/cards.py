@@ -30,7 +30,9 @@ from feishu_bridge.lark import _FENCE_RE, _fence_states, _with_mention, code_spa
 CARD_EVENT_TYPE = "card.action.trigger"
 PAYLOAD_MARK = "fb"  # value key marking buttons of this bridge; its value is the payload version
 PAYLOAD_VERSION = 1
-ACTIONS = {"ok": "/ok", "no": "/no", "stop": "/stop", "retry": "/retry", "menu": "/menu"}
+# Button actions -> the text command each stands for; "join" (cards about a group the bot was added to, whose
+# chat id rides in the value's topic field) has none.
+ACTIONS = {"ok": "/ok", "no": "/no", "stop": "/stop", "retry": "/retry", "menu": "/menu", "join": ""}
 QUEUED_ACTIONS = frozenset({"retry"})  # runs an agent: same per-topic FIFO as messages
 # Buttons of the 🧰 常用功能 card (action "menu"): reference -> the text command they stand for.
 MENU_ITEMS = {
@@ -543,6 +545,92 @@ def without_buttons(card_content: Any, note: str = "") -> dict | None:
         kept.append(_note(note))
     config = value.get("config") if isinstance(value.get("config"), dict) else {}
     return {**value, "config": {**config, "update_multi": True}, "body": {**value["body"], "elements": kept}}
+
+
+# ---------------------------------------------------------------- groups the bot is added to (auto_bind)
+
+JOIN_ALLOW, JOIN_IGNORE = "allow", "ignore"  # an owner's answer when someone else added the bot to a group
+JOIN_SOLO, JOIN_OPEN, JOIN_UNBIND = "solo", "open", "unbind"  # buttons on the card in a group it bound
+JOIN_OUTCOMES = {
+    "bound": ("✅ 已开通", "green"),
+    "ignored": ("已忽略", "grey"),
+    "left": ("机器人已被移出群", "grey"),
+}
+
+
+def _group_name(name: str) -> str:
+    return f"群「{escape_card_text(name)}」" if name.strip() else "这个群"
+
+
+def join_request_card(chat_id: str, name: str, operator: str, folder: str, access: str, *, external: bool) -> dict:
+    """🔔 sent privately to each owner: someone else added the bot to a group; 开通 binds it, 忽略 keeps it silent."""
+    lines = [f"{card_person(operator)} 把我拉进了{_group_name(name)}。"]
+    if external:
+        lines.append("⚠️ 这是外部群，群里有其他企业的成员。")
+    lines.append(f"开通后：工作目录 {code_span(folder)}；{access}")
+    return card(
+        "🔔 新群等你确认",
+        "orange",
+        [
+            _markdown("\n".join(lines)),
+            button_row(
+                button("开通", action_value("join", chat_id, JOIN_ALLOW), "primary_filled"),
+                button("忽略", action_value("join", chat_id, JOIN_IGNORE)),
+            ),
+            _note("忽略后群里 @我 不会有回应；之后你在群里 @我 也能开通"),
+        ],
+        summary=f"新群等你确认：{name}",
+        forward=False,  # only an owner can answer it
+    )
+
+
+def join_result_card(name: str, outcome: str, *, folder: str = "", operator: str = "") -> dict:
+    """The owner's 🔔 card once the group is bound, ignored, or the bot was removed from it."""
+    title, template = JOIN_OUTCOMES[outcome]
+    group = _group_name(name)
+    if outcome == "bound":
+        text = f"{group}已开通，工作目录 {code_span(folder)}。"
+    elif outcome == "ignored":
+        text = f"{group}里 @我 不会有回应；之后你在群里 @我 可以开通。"
+    else:
+        text = f"{group}已不需要处理。"
+    elements = [_markdown(text)]
+    if operator:
+        elements.append(_note(f"由 {card_person(operator)} 处理"))
+    return card(title, template, elements, summary=f"{title}：{name}")
+
+
+def group_card(chat_id: str, folder: str, access: str, *, solo: bool) -> dict:
+    """👋 in a group the bridge just bound: its folder and who may use it, with buttons for owners."""
+    if solo:
+        toggle = button("所有成员可用", action_value("join", chat_id, JOIN_OPEN))
+    else:
+        toggle = button("仅主人可用", action_value("join", chat_id, JOIN_SOLO))
+    return card(
+        "👋 本群已接入",
+        "blue",
+        [
+            _markdown(f"工作目录：{code_span(folder)}\n{access}"),
+            _markdown("新建话题 @我 描述任务即可；@我 /help 查看命令。"),
+            button_row(toggle, button("解除绑定", action_value("join", chat_id, JOIN_UNBIND), "danger")),
+            _note("按钮只对主人有效"),
+        ],
+        summary="本群已接入",
+        forward=False,  # its buttons change it
+    )
+
+
+def group_unbound_card(folder: str, operator: str) -> dict:
+    """The 👋 card after an owner pressed 解除绑定."""
+    return card(
+        "已解除绑定",
+        "grey",
+        [
+            _markdown(f"本群不再响应 @；工作目录 {code_span(folder)} 保留。主人在群里 @我 可重新开通。"),
+            _note(f"由 {card_person(operator)} 处理"),
+        ],
+        summary="已解除绑定",
+    )
 
 
 MENU_TITLE = "🧰 常用功能"

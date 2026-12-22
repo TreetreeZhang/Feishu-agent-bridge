@@ -50,6 +50,9 @@ class CardButtons(BridgeCore):
 
     def handle_card_action(self, action: CardAction) -> None:
         """One click, from the EventDispatcher: 允许/拒绝/⏹ on the control executor, 重试 in the topic's queue."""
+        if action.name == "join":  # an owner's private card, or a group's 👋 card, which may no longer be bound
+            self._join_click(action)  # type: ignore[attr-defined]
+            return
         binding = self.binding_for(action.chat_id)
         if binding is None:
             LOGGER.info("ignoring card click from unbound chat %s", action.chat_id)

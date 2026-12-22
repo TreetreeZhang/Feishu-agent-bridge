@@ -98,6 +98,25 @@ feishu-bridge install-service            # 安装并启动 systemd 用户服务
 - 改了 `direct_messages` 要重启服务；目录要先建好。应用需要 `im:message.p2p_msg:readonly`（读取用户发给机器人的单聊消息），
   `lark-cli event consume im.message.receive_v1 --as bot --dry-run` 显示 `scopes_granted: ok` 即可。
 
+## 拉机器人进群自动接入
+
+配置里加上 `auto_bind`，把机器人拉进群就能用，不用再手改 `folders`：
+
+```json
+{ "auto_bind": { "root": "~/bridge-workspaces", "folder": { "member_docs": true } } }
+```
+
+- **主人拉的群**：立刻绑定。在 `root` 下按群名建一个新目录（只取群名里的英文和数字，「Calibration & R2S」→
+  `calibration-r2s`；没有就用 `group-<群 ID 尾号>`），写进配置的 `folders`，群里发一张“👋 本群已接入”卡片。
+  主人在没绑定的群里 @机器人 也一样：立刻绑定，再回答这条消息（机器人进群时 bridge 恰好没在运行也不影响）。
+- **别人拉的群**：先不绑定。机器人私聊每位主人一张“🔔 新群等你确认”卡片（谁拉的、是否外部群、将来的目录），
+  点“开通”就绑定，点“忽略”就不理会；群里会说明在等主人确认。忽略后成员 @机器人 没有回应，主人之后在群里 @机器人 仍可开通。
+- 新群所有成员都可以 @机器人 提问：主人的任务可写，其他人只读（能读他们发来或引用的文件，不能改本地文件）。
+  `folder` 里的字段原样写进新群的 `folders[]` 条目（如 `member_docs`、`profile`、`allowed_senders`）。
+- “👋”卡片上的按钮只对主人有效：“仅主人可用 / 所有成员可用”切换 `allowed_senders`，“解除绑定”移除这条绑定（目录保留）。
+- **机器人被移出群**：自动解除绑定，目录和里面的文件保留；以后再拉进来，用回原来的目录和设置。
+- 需要在开发者后台订阅两个事件，见[飞书后台需要开通的权限](#飞书后台需要开通的权限)；改了 `auto_bind` 要重启服务。
+
 ## 跨群总览：标记和多维表格看板
 
 项目一多，话题散在各个群里。两样东西帮你不用挨个翻群：
@@ -151,14 +170,15 @@ feishu-bridge dashboard          # 以 lark-cli 用户的身份建多维表格�
 
 ## 飞书后台需要开通的权限
 
-基础功能只需要“快速开始”里列出的权限。下面三项是可选的增强，在飞书开发者后台为应用开通后，**创建并发布新版本**才会生效，
-不需要改配置；按钮在开通后 10 分钟内自动可用（或重启服务立即可用）。
+基础功能只需要“快速开始”里列出的权限。下面几项是可选的增强，在飞书开发者后台为应用开通后，**创建并发布新版本**才会生效，
+除自动接入群外不需要改配置；按钮在开通后 10 分钟内自动可用（或重启服务立即可用）。
 
 | 功能 | 在开发者后台开通 |
 | --- | --- |
 | 卡片按钮（允许 / 拒绝 / 停止 / 重试、常用功能菜单） | 事件与回调 → 回调配置：选择“使用长连接接收回调”，添加 `card.action.trigger`（卡片回传交互） |
 | 话题里不用 @ | 权限管理：`im:message.group_msg`（获取群组中所有消息，需要管理员审批）或 `im:message.group_msg:readonly` |
 | agent 把文件发回话题 | 权限管理：`im:resource`（获取与上传图片或文件资源） |
+| 拉机器人进群自动接入（`auto_bind`） | 事件与回调 → 事件配置：使用长连接，添加 `im.chat.member.bot.added_v1`（机器人进群）和 `im.chat.member.bot.deleted_v1`（机器人被移出群）；权限管理：`im:chat.members:bot_access` |
 
 开通后可以用 `lark-cli event consume card.action.trigger --as bot --dry-run` 检查卡片回调是否就绪。
 
@@ -193,6 +213,7 @@ feishu-bridge dashboard          # 以 lark-cli 用户的身份建多维表格�
 | `disable_agent_sandbox` | `"auto"` | 是否跳过 Codex/Cursor 的 bwrap 沙箱；`auto` 按本机探测结果决定 |
 | `bot_open_id` | 自动探测 | 机器人 open_id |
 | `direct_messages` | 关闭 | `{"path": "<目录>"}`：主人可以私聊机器人派任务，在这个目录里运行，见[私聊机器人](#私聊机器人) |
+| `auto_bind` | 关闭 | `{"root": "<目录>", "folder": {...}}`（或 `true`：目录 `~/bridge-workspaces`）：机器人被拉进群时自动绑定一个新目录，见[拉机器人进群自动接入](#拉机器人进群自动接入) |
 | `flag_topics` | `false` | 你发起的任务结束时把话题放进你的飞书「标记」列表，见[跨群总览](#跨群总览标记和多维表格看板) |
 | `dashboard` | 无 | 多维表格看板的位置，由 `feishu-bridge dashboard` 写入，不用手填 |
 
