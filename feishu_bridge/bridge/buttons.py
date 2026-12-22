@@ -49,7 +49,7 @@ class CardButtons(BridgeCore):
     # ------------------------------------------------------------- clicks
 
     def handle_card_action(self, action: CardAction) -> None:
-        """One click, from the EventDispatcher: 允许/拒绝/⏹ on the control executor, 重试 in the topic's queue."""
+        """One click, from the EventDispatcher: queued in the topic if it starts a run, else on the control executor."""
         if action.name == "join":  # an owner's private card, or a group's 👋 card, which may no longer be bound
             self._join_click(action)  # type: ignore[attr-defined]
             return
@@ -76,6 +76,9 @@ class CardButtons(BridgeCore):
             return
         if action.name == "retry":
             self._retry_click(incoming, action, claim)
+            return
+        if action.name in ("grant", "refuse"):
+            self._write_request_click(incoming, action, claim)  # type: ignore[attr-defined]
             return
         if not self.store.claim_message(claim):
             LOGGER.info("ignoring duplicate card click %s", action.event_id)

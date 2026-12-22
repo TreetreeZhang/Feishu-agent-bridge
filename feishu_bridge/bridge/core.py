@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 LOGGER = logging.getLogger(__name__)
 
 # messages.status for each outcome of a queued message.
+QUEUED_REACTION = "OneSecond"  # "稍等" on a message that waits for the topic's running task
 MESSAGE_STATUS = {"done": "completed", "failed": "failed", "stopped": "stopped"}
 
 CONFIG_CHECK_SECONDS = 2.0  # how often binding_for looks whether the config file changed

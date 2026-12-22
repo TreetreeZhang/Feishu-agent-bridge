@@ -4,6 +4,12 @@
 
 ### Added
 
+- Members can ask the owners for more than read-only: when a member's request needs it (e.g. editing project files),
+  the agent does what it can and ends its answer with a plan, which the bridge posts in the topic as a 🔐 card that
+  @-mentions the owners. 允许 continues in the same session as a run of that owner, told to do only the plan; 不允许
+  tells the member. The topic is not blocked meanwhile, a request is answered once and expires after 7 days, and the
+  member's later messages are read-only again. While the topic is busy, a clicked card shows ⏳. Without card
+  callbacks the request is a message and the owner replies "可以改".
 - `auto_bind`: groups the bot is added to bind themselves. When an owner adds the bot, or @-mentions it in a group
   that is not bound (which also covers an addition the bridge missed), the group gets a new folder under
   `auto_bind.root` (default `~/bridge-workspaces`), named after the ASCII words of the group's name, with the

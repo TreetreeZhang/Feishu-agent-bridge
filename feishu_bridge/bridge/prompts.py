@@ -31,11 +31,13 @@ def build_prompt(
     docs: bool = False,
     edit_dir: Path | None = None,
     edit_commands: bool = False,
+    ask: str = "",
 ) -> str:
     """The prompt for one topic message: working-directory and permission preamble, then the user's text.
 
     `outbox` (runs that may write) is where the agent leaves files to send back to the topic. `edit_dir` is the
-    attachment directory a read-only run may change, `edit_commands` whether it can run commands there.
+    attachment directory a read-only run may change, `edit_commands` whether it can run commands there; `ask` tells
+    it how to have an owner allow more.
     """
     if access == "readonly" and edit_dir is not None:
         how = "Edit、Write 或 feishu_files 的 run 工具（在里面执行命令）" if edit_commands else "Edit、Write"
@@ -55,6 +57,7 @@ def build_prompt(
             "你可以用 feishu_docs 工具读取飞书文档（read_doc），并修改请求人自己是所有者的文档（update_doc）；"
             "主人的文档要主人在话题里批准后才能改，其他人的文档不能改。不要尝试用其他方式修改文档。"
         )
+    permission += ask
     if outbox is not None:
         permission += outbox_prompt(outbox)
     # A private chat runs in a scratch folder rather than a project, so say so.

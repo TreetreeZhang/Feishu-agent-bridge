@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 from feishu_bridge.attachments import QuotedMessage, quote_prompt
 from feishu_bridge.bridge.core import BridgeCore, Incoming, RunningTask
 from feishu_bridge.bridge.prompts import RESUME_PROMPT, build_prompt
+from feishu_bridge.bridge.write_requests import ASK_PROMPT, ASKED, split_write_request
 from feishu_bridge.cards import action_value
 from feishu_bridge.commands import is_retry_text
 from feishu_bridge.config import AgentProfile
@@ -127,12 +128,16 @@ class AgentRuns(BridgeCore):
         # The names an agent treats as instructions or settings are kept out of a directory members can change.
         self.attachments.neutralize(key)
         edits = self._may_edit_attachments(incoming, agent, access)
+        asks = self._may_ask_owner(incoming, access)
+        plan = ""  # what the answer asks an owner to allow
 
         def body(task: RunningTask) -> AgentResult:
             # Document tools use the broker for an owner's approval of edits to an owner's document.
             wants_channel = access == "ask" or (docs is not None and self.approvals is not None)
             channel = self._open_approvals(incoming, task) if wants_channel else None
             hooks = self._hooks(task, on_session)
+            if asks and (show := hooks.on_text) is not None:
+                hooks = replace(hooks, on_text=lambda value: show(split_write_request(value)[0]))
             # Runs that may write or edit attachments get an outbox whose files are sent to the topic after the answer.
             outbox = self.attachments.open_outbox(run_id) if access != "readonly" or edits else None
             extra_dirs = self.attachments.run_dirs(key, outbox)  # this topic's attachments + the outbox
@@ -151,6 +156,7 @@ class AgentRuns(BridgeCore):
                         docs=docs is not None,
                         edit_dir=self.attachments.topic_dir(key) if edits else None,
                         edit_commands=self.confined_commands,
+                        ask=ASK_PROMPT if asks else "",
                     ),
                     thread_id=thread_id,
                     access=access,
@@ -176,6 +182,11 @@ class AgentRuns(BridgeCore):
                     self.mirror.skip_to_end(key)
             known_thread[0] = result.thread_id or known_thread[0]
             save(known_thread[0])
+            if asks:
+                nonlocal plan
+                answer, plan = split_write_request(result.text)
+                if plan or answer:
+                    result = replace(result, text=answer or ASKED)
             return result
 
         interrupted = False
@@ -189,6 +200,8 @@ class AgentRuns(BridgeCore):
             self.store.clear_pending_request(key)
             if access != "readonly" or edits:
                 self._send_outbox(incoming.message_id, run_id)
+            if plan:
+                self._post_write_request(incoming, run_id, original, plan)
 
         try:
             return self._run_with_progress(

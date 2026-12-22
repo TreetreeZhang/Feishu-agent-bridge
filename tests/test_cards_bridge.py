@@ -33,9 +33,10 @@ except ModuleNotFoundError:  # run as tests.test_cards_bridge from the repositor
         run_in_thread,
     )
 
+from feishu_bridge.bridge.write_requests import MAX_PLAN_CHARS, WRITE_REQUEST_MARK, split_write_request
 from feishu_bridge.cards import CardCallbacks, action_value, card_json, parse_card_action
 from feishu_bridge.config import FolderBinding
-from feishu_bridge.runners.base import AgentCancelled
+from feishu_bridge.runners.base import AgentCancelled, AgentResult
 
 
 def card_title(card):
@@ -370,6 +371,139 @@ class ApprovalButtonTests(CardBridgeTestCase):
         worker.join(3)
         self.assertEqual(self.decisions, [(True, "")])
         self.assertEqual(lark.updates, [])
+
+
+class WriteRequestTests(CardBridgeTestCase):
+    """A member's read-only run asks the owner; 允许 starts the owner's own run in the same session."""
+
+    KEY = "oc_chat:om_root"
+
+    def ask(self, text=f"看过了，要改 USD。\n\n{WRITE_REQUEST_MARK}\n修改 scene.usd 的 *材质*", **options):
+        """A member's message whose answer is `text`; returns (bridge, runner, lark)."""
+
+        def answer(request, hooks):
+            hooks.on_text(text)
+            return AgentResult("thread-1", text)
+
+        runner = FakeRunner("claude", [answer])
+        config = make_config(
+            self.folder,
+            default_profile="claude",
+            write_senders=frozenset({"ou_owner"}),
+            **options.pop("config", {}),
+        )
+        bridge, _, lark = self.make(config, make_runners(claude=runner), **options)
+        bridge.handle_event(message("om_root", "把材质改成金属", sender_id="ou_user"))
+        return bridge, runner, lark
+
+    def test_allow_runs_the_plan_once_as_the_owner(self) -> None:
+        bridge, runner, lark = self.ask()
+        self.assertEqual(runner.requests[0].access, "readonly")
+        self.assertIn(WRITE_REQUEST_MARK, runner.requests[0].prompt)
+        reply_to, ask, key, ask_id = lark.wait_for_card("🔐 需要批准")
+        self.assertEqual((reply_to, key), ("om_root", "ask-om_root"))
+        grant, refuse = action_value("grant", "om_root", "om_root"), action_value("refuse", "om_root", "om_root")
+        self.assertEqual(buttons(ask), [grant, refuse])
+        for part in ("<at id=ou_owner></at>", "person id='ou_user'", "把材质改成金属", "修改 scene.usd 的 *材质*"):
+            self.assertIn(part, text_of(ask))
+        others = [text_of(card) for _, card, _, card_id in lark.cards if card_id != ask_id]
+        others += [text_of(card) for _, card in lark.updates]
+        self.assertTrue([text for text in others if "看过了，要改 USD。" in text])
+        self.assertFalse([text for text in others if WRITE_REQUEST_MARK in text or "scene.usd" in text])
+
+        bridge.handle_card_action(click(grant, ask_id, operator="ou_user", event_id="ev_1", card=ask))
+        self.assertIn("只有 owner 可以批准", lark.replies[-1][1])
+        self.assertEqual((len(runner.requests), lark.updated(ask_id)), (1, []))
+
+        bridge.handle_card_action(click(grant, ask_id, operator="ou_owner", event_id="ev_2", card=ask))
+        self.assertEqual(len(runner.requests), 2)
+        granted = runner.requests[1]
+        self.assertEqual((granted.access, granted.thread_id), ("write", "thread-1"))
+        for part in ("只做下面批准的操作", "修改 scene.usd 的 *材质*", "把材质改成金属"):
+            self.assertIn(part, granted.prompt)
+        self.assertNotIn(WRITE_REQUEST_MARK, granted.prompt)
+        closed = lark.updated(ask_id)[0]
+        self.assertEqual(buttons(closed), [])
+        self.assertIn("✅ 已允许，由 <person id='ou_owner'", text_of(closed))
+        self.assertIn("scene.usd", text_of(closed))  # the card keeps what was allowed
+        self.assertTrue([text for text in lark.texts() if "🔓 已允许" in text and "ou_user" in text])
+
+        # Redelivered, clicked again, or refused afterwards: nothing runs and the card keeps its answer.
+        for value, event_id in ((grant, "ev_2"), (grant, "ev_3"), (refuse, "ev_4")):
+            bridge.handle_card_action(click(value, ask_id, operator="ou_owner", event_id=event_id, card=ask))
+        self.assertEqual((len(runner.requests), len(lark.updated(ask_id))), (2, 1))
+
+        # The approval covered that one request: the member's next message is read-only again.
+        bridge.handle_event(message("om_next", "再改一处", root_id="om_root", sender_id="ou_user"))
+        self.assertEqual(runner.requests[2].access, "readonly")
+
+    def test_refuse_tells_the_member_and_runs_nothing(self) -> None:
+        bridge, runner, lark = self.ask()
+        _, ask, _, ask_id = lark.wait_for_card("🔐 需要批准")
+        bridge.handle_card_action(click(buttons(ask)[1], ask_id, operator="ou_owner", event_id="ev_1", card=ask))
+        bridge.handle_card_action(click(buttons(ask)[0], ask_id, operator="ou_owner", event_id="ev_2", card=ask))
+        self.assertEqual(len(runner.requests), 1)
+        self.assertIn("🚫 已拒绝", text_of(lark.updated(ask_id)[-1]))
+        self.assertTrue([text for text in lark.texts() if "主人没有同意" in text and "ou_user" in text])
+
+    def test_old_requests_expire(self) -> None:
+        bridge, runner, lark = self.ask()
+        _, ask, _, ask_id = lark.wait_for_card("🔐 需要批准")
+        with bridge.store.db:
+            bridge.store.db.execute("UPDATE write_requests SET created_at = created_at - 8 * 86400")
+        bridge.handle_card_action(click(buttons(ask)[0], ask_id, operator="ou_owner", card=ask))
+        self.assertEqual(len(runner.requests), 1)
+        self.assertIn("已过期", text_of(lark.updated(ask_id)[-1]))
+
+    def test_a_failed_start_leaves_the_buttons_working(self) -> None:
+        bridge, runner, lark = self.ask()
+        _, ask, _, ask_id = lark.wait_for_card("🔐 需要批准")
+        reply, lark.reply = lark.reply, lambda *args: (_ for _ in ()).throw(RuntimeError("offline"))
+        bridge.handle_card_action(click(buttons(ask)[0], ask_id, operator="ou_owner", event_id="ev_1", card=ask))
+        lark.reply = reply
+        self.assertEqual((len(runner.requests), lark.updated(ask_id)), (1, []))
+        bridge.handle_card_action(click(buttons(ask)[0], ask_id, operator="ou_owner", event_id="ev_2", card=ask))
+        self.assertEqual(len(runner.requests), 2)
+
+    def test_waiting_behind_a_running_task_shows_on_the_card(self) -> None:
+        bridge, _, lark = self.ask()
+        _, ask, _, ask_id = lark.wait_for_card("🔐 需要批准")
+        action = click(buttons(ask)[0], ask_id, operator="ou_owner", card=ask)
+        self.assertTrue(action.queued)
+        bridge.notify_click_queued(action)
+        bridge.notify_click_queued(action)
+        added = [item for item in lark.reactions if item[0] == ask_id]
+        self.assertEqual([item[1] for item in added], ["OneSecond"])
+        bridge.handle_card_action(action)
+        self.assertEqual(bridge.queued_reactions, {})
+        self.assertIn(ask_id, [item[0] for item in lark.removed])
+
+    def test_without_buttons_the_owner_answers_in_words(self) -> None:
+        _, _, lark = self.ask(buttons_on=False)
+        text = next(text for text in lark.texts() if "🔐" in text)
+        self.assertIn('<at user_id="ou_owner"></at>', text)
+        self.assertIn("可以改", text)
+
+    def test_only_members_who_cannot_write_ask(self) -> None:
+        _, runner, lark = self.ask(text="只是回答")
+        self.assertEqual(lark.find_cards("🔐 需要批准"), [])
+        writers = (FolderBinding(self.folder, "oc_chat", frozenset(), writers=frozenset({"ou_user"})),)
+        blocked = (FolderBinding(self.folder, "oc_chat", frozenset({"ou_user"})),)  # the owner cannot click there
+        for bindings in (writers, blocked):
+            with tempfile.TemporaryDirectory() as temp:
+                config = {"bindings": bindings, "db_path": Path(temp) / "bridge.sqlite3"}
+                _, runner, lark = self.ask(config=config)
+                self.assertNotIn(WRITE_REQUEST_MARK, runner.requests[0].prompt)
+                self.assertEqual(lark.find_cards("🔐 需要批准"), [])
+
+    def test_split_write_request(self) -> None:
+        mark = WRITE_REQUEST_MARK
+        self.assertEqual(split_write_request(f"好\n\n**{mark}**：改 a.py\n跑测试"), ("好", "改 a.py\n跑测试"))
+        self.assertEqual(split_write_request(f"好\n{mark}"), ("好", ""))
+        self.assertEqual(split_write_request(f"行内的 {mark} 不算"), (f"行内的 {mark} 不算", ""))
+        plan = split_write_request(f"{mark} " + "长" * (MAX_PLAN_CHARS + 1))[1]
+        self.assertIn("已省略", plan)
+        self.assertEqual(plan.count("长"), MAX_PLAN_CHARS + 1)  # one of them in the note
 
 
 class NoMentionTests(CardBridgeTestCase):

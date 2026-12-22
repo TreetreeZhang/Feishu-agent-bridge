@@ -2,6 +2,7 @@
 
 import json
 import logging
+import queue
 import signal
 import subprocess
 import sys
@@ -287,6 +288,8 @@ class CardTarget:
 class CardDispatchTests(unittest.TestCase):
     def test_buttons_bypass_the_queue_but_retry_waits_for_its_topic(self):
         target = CardTarget(block=True)
+        waiting = queue.Queue()
+        target.notify_click_queued = waiting.put
         dispatcher = EventDispatcher(target, 1)
         self.addCleanup(dispatcher.shutdown)
         self.addCleanup(target.release.set)
@@ -300,6 +303,7 @@ class CardDispatchTests(unittest.TestCase):
         dispatcher.submit_card_action(card_click("retry", event_id="ev_2"))
         self.assertFalse(target.acted.wait(0.2))
         self.assertEqual(dispatcher.queue_depth("oc_chat:om_root"), 1)
+        self.assertEqual(waiting.get(timeout=2).name, "retry")  # so the card can show that the click waits
         target.release.set()
         self.assertTrue(target.acted.wait(2))
         action, thread = target.actions[1]
@@ -326,6 +330,7 @@ class CardDispatchTests(unittest.TestCase):
 
 FAKE_CLI = """#!{python}
 import json, sys, time
+import queue
 key = sys.argv[3]
 with open({log!r}, "a") as log:
     log.write(key + "\\n")

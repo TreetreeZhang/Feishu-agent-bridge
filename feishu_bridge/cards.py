@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -32,8 +33,18 @@ PAYLOAD_MARK = "fb"  # value key marking buttons of this bridge; its value is th
 PAYLOAD_VERSION = 1
 # Button actions -> the text command each stands for; "join" (cards about a group the bot was added to, whose
 # chat id rides in the value's topic field) has none.
-ACTIONS = {"ok": "/ok", "no": "/no", "stop": "/stop", "retry": "/retry", "menu": "/menu", "join": ""}
-QUEUED_ACTIONS = frozenset({"retry"})  # runs an agent: same per-topic FIFO as messages
+# "grant" and "refuse" answer a member's request for a writable run (write_request_card); no command stands for them.
+ACTIONS = {
+    "ok": "/ok",
+    "no": "/no",
+    "stop": "/stop",
+    "retry": "/retry",
+    "menu": "/menu",
+    "join": "",
+    "grant": "",
+    "refuse": "",
+}
+QUEUED_ACTIONS = frozenset({"retry", "grant"})  # runs an agent: same per-topic FIFO as messages
 # Buttons of the 🧰 常用功能 card (action "menu"): reference -> the text command they stand for.
 MENU_ITEMS = {
     "status": "/status",
@@ -79,7 +90,7 @@ def action_value(name: str, root_id: str, ref: str = "") -> dict[str, Any]:
 class CardAction:
     """A click on one of the bridge's buttons. `operator_id` is NOT authorized yet; check it like a sender."""
 
-    name: str  # "ok" | "no" | "stop" | "retry" | "menu"
+    name: str  # one of ACTIONS
     chat_id: str
     root_id: str  # topic root from the button value
     ref: str  # approval request id / run reference / menu item; "" when absent
@@ -375,6 +386,30 @@ def approval_card(summary: str, *, root_id: str, request_id: str, requester: str
         ],
         summary=f"🔐 需要批准：{summary}",
         forward=False,  # only the topic can answer it; the decided card (approval_result_card) can be forwarded
+    )
+
+
+def write_request_card(
+    request: str, plan: str, *, root_id: str, ref: str, requester: str, owners: Sequence[str]
+) -> dict:
+    """A member's run asks the owners to go on with write access; `plan` is shown whole, as plain text."""
+    who = " ".join(card_mention(owner) for owner in owners)
+    return card(
+        "🔐 需要批准",
+        "orange",
+        [
+            _markdown(f"{who} {card_person(requester)} 的请求需要你批准：".strip()),
+            _plain(request),
+            _markdown("**批准后会执行：**"),
+            _plain(plan),
+            button_row(
+                button("允许", action_value("grant", root_id, ref), "primary_filled"),
+                button("不允许", action_value("refuse", root_id, ref), "danger"),
+            ),
+            _note("允许后，agent 会以你的权限执行这一次，能修改项目文件和运行命令。7 天内有效。"),
+        ],
+        summary=f"🔐 需要批准：{plan}",
+        forward=False,
     )
 
 

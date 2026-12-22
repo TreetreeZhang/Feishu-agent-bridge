@@ -40,6 +40,16 @@ class Session:
 
 
 @dataclass(frozen=True)
+class WriteRequest:
+    """What a member's read-only run asked the owners to allow."""
+
+    sender_id: str
+    request: str
+    plan: str
+    state: str  # "open" | "granted" | "refused"
+
+
+@dataclass(frozen=True)
 class PendingRequest:
     session_key: str
     prompt: str
@@ -136,6 +146,15 @@ class Store:
                     prompt TEXT NOT NULL,
                     sender_id TEXT NOT NULL DEFAULT '',
                     saved_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS write_requests (
+                    run_id TEXT PRIMARY KEY,
+                    session_key TEXT NOT NULL,
+                    sender_id TEXT NOT NULL,
+                    request TEXT NOT NULL,
+                    plan TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    created_at REAL NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS agent_runs (
                     run_id TEXT PRIMARY KEY,
@@ -606,6 +625,36 @@ class Store:
     def clear_pending_request(self, session_key: str) -> None:
         with self.lock, self.db:
             self.db.execute("DELETE FROM pending_requests WHERE session_key = ?", (session_key,))
+
+    # ------------------------------------------------------------ members' requests for a writable run
+
+    def add_write_request(self, run_id: str, session_key: str, sender_id: str, request: str, plan: str) -> None:
+        with self.lock, self.db:
+            self.db.execute(
+                "INSERT OR REPLACE INTO write_requests VALUES (?, ?, ?, ?, ?, 'open', ?)",
+                (run_id, session_key, sender_id, request, plan, time.time()),
+            )
+
+    def settle_write_request(self, run_id: str, session_key: str, state: str, max_age_seconds: float) -> bool:
+        """Answer an open request of this topic; False when it was answered before or is too old."""
+        with self.lock, self.db:
+            changed = self.db.execute(
+                "UPDATE write_requests SET state = ? "
+                "WHERE run_id = ? AND session_key = ? AND state = 'open' AND created_at >= ?",
+                (state, run_id, session_key, time.time() - max_age_seconds),
+            ).rowcount
+        return changed > 0
+
+    def get_write_request(self, run_id: str) -> WriteRequest | None:
+        with self.lock:
+            row = self.db.execute(
+                "SELECT sender_id, request, plan, state FROM write_requests WHERE run_id = ?", (run_id,)
+            ).fetchone()
+        return WriteRequest(**row) if row else None
+
+    def reopen_write_request(self, run_id: str) -> None:
+        with self.lock, self.db:
+            self.db.execute("UPDATE write_requests SET state = 'open' WHERE run_id = ?", (run_id,))
 
     # ------------------------------------------------------------ run journal
 

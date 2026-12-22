@@ -25,6 +25,11 @@ share agent context; do not mix mutually untrusted users in one topic.
   also when `allowed_senders` is set.
 - Everyone else admitted by the chat allowlist gets read-only execution. Their Claude runs may
   still change the attachments of their topic (see "Attachments and buttons").
+- A read-only member's run can ask the owners for write access: its answer ends with a plan, which the bridge posts as
+  a card. An owner's 允许 starts one run with that owner's access, in the topic's session. The card shows the plan
+  whole and as plain text, and the run is told to do only that, but this is an instruction to the agent, not a
+  technical limit: the session also holds everything members wrote, and they may have changed the topic's attachments
+  since. Allow it only when you would send the same request yourself. Each request can be answered once, within 7 days.
 - `/stop` is allowed for owners and for the sender of the running task. `/ok` and
   `/no` are owner-only. Retrying a pending request requires its original sender and
   uses their current permissions. A retry is a new execution and can repeat partial
@@ -111,7 +116,7 @@ share agent context; do not mix mutually untrusted users in one topic.
   puts there are posted to the topic after the answer; anything placed there is visible to every member of the group.
 - Card buttons carry no authority of their own: each click is checked against the
   clicking user's open_id with the same rules as the text commands (approve/deny:
-  owners; stop: owners or the task's sender; retry: the original sender).
+  and members' write requests: owners; stop: owners or the task's sender; retry: the original sender).
 - With the "receive all group messages" scope, Feishu delivers every message of every
   group the bot is in; the bridge acts only on replies inside topics it already
   handles in bound chats, and still ignores messages that mention only other people.
@@ -119,7 +124,8 @@ share agent context; do not mix mutually untrusted users in one topic.
 ## Stored data
 
 SQLite contains message identifiers, pending prompts, session mappings, errors,
-and handoff summaries. Approval requests are kept in memory only. Agent CLIs also keep their own session histories. Keep
+handoff summaries, and members' write requests with their plans. Approval requests of running tasks are kept in memory
+only. Agent CLIs also keep their own session histories. Keep
 configuration, databases, backups, credentials, and service logs out of Git.
 Raw CLI errors may appear in chat replies; use only trusted chats and avoid
 putting secrets in command arguments or prompts. Protect the service user's home.

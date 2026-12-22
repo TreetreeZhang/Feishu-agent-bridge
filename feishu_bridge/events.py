@@ -189,7 +189,9 @@ class EventDispatcher:
             LOGGER.info("ignored card event %s: not a bridge button", event.get("event_id") or "?")
             return
         if action.queued:
-            self._enqueue(action.key, action)
+            notify = getattr(self.bridge, "notify_click_queued", None)
+            if self._enqueue(action.key, action) and notify is not None:
+                self._spawn(notify, action)
         else:
             self._spawn(handler, action)
 

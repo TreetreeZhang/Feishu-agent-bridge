@@ -2,8 +2,9 @@
 
 `Bridge` combines the mixins of this package: routing (which messages), control (fast-path commands),
 topic_commands (queued commands), runs (agent runs), resume (continuing runs a restart interrupted),
-approvals (approval requests), profiles (profiles and access), groups (binding groups the bot is added to), all
-built on core (shared state); prompts holds the agent prompt text.
+approvals (approval requests), write_requests (members asking the owners for a writable run), profiles
+(profiles and access), groups (binding groups the bot is added to), all built on core (shared state); prompts
+holds the agent prompt text.
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ from typing import Any
 from feishu_bridge.bridge.approvals import ApprovalRelay
 from feishu_bridge.bridge.buttons import CardButtons
 from feishu_bridge.bridge.control import ControlCommands
-from feishu_bridge.bridge.core import MESSAGE_STATUS, BridgeCore, Incoming, RunningTask
+from feishu_bridge.bridge.core import MESSAGE_STATUS, QUEUED_REACTION, BridgeCore, Incoming, RunningTask
 from feishu_bridge.bridge.groups import GroupJoins
 from feishu_bridge.bridge.profiles import Profiles
 from feishu_bridge.bridge.prompts import HANDOFF_PROMPT
@@ -28,17 +29,26 @@ from feishu_bridge.bridge.topic_commands import (
     USE_COMMANDS,
     TopicCommands,
 )
+from feishu_bridge.bridge.write_requests import WriteRequests
 
 __all__ = ["HANDOFF_PROMPT", "Bridge", "BridgeCore", "Incoming", "RunningTask"]
 
 LOGGER = logging.getLogger(__name__)
 
 QUEUED_NOTICE = "⏳ 已排队（前面还有 {ahead} 个），当前任务完成后自动处理；@我 `/stop` 可中止当前任务。"
-QUEUED_REACTION = "OneSecond"  # "稍等" on a message that waits for the topic's running task
 
 
 class Bridge(
-    Routing, ControlCommands, TopicCommands, AgentRuns, Resumption, ApprovalRelay, CardButtons, Profiles, GroupJoins
+    Routing,
+    ControlCommands,
+    TopicCommands,
+    AgentRuns,
+    Resumption,
+    ApprovalRelay,
+    WriteRequests,
+    CardButtons,
+    Profiles,
+    GroupJoins,
 ):
     """Routes topic messages to agent sessions; the queued path lives here, everything else in the mixins.
 
