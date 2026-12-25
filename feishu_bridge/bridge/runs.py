@@ -376,7 +376,7 @@ class AgentRuns(BridgeCore):
             self.running[incoming.key] = task
         if self.shutting_down.is_set():
             cancel.set()
-        notify = mention(incoming.sender_id)
+        notify = "" if incoming.bot else mention(incoming.sender_id)  # an @ invites the bot to answer back
 
         def local_command() -> str:
             try:

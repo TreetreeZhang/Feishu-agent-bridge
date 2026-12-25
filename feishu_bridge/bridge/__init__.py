@@ -79,6 +79,11 @@ class Bridge(
         if not self.store.claim_message(claim_id):
             LOGGER.info("ignoring duplicate message: %s", claim_id)
             return
+        if incoming.bot and not self._bot_budget(incoming.key):
+            # No notice: an answer to a bot is what keeps two bots going.
+            LOGGER.warning("ignoring bot message %s: its topic took enough bot messages this hour", message_id)
+            self.store.finish_message(claim_id, "stopped", "bot message limit")
+            return
         if message_id != incoming.root_id:
             # The answer opens a thread under this message; replies there must reach this conversation.
             self.store.alias_session(f"{incoming.chat_id}:{message_id}", incoming.key)

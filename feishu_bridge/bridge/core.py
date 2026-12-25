@@ -31,6 +31,8 @@ QUEUED_REACTION = "OneSecond"  # "稍等" on a message that waits for the topic'
 MESSAGE_STATUS = {"done": "completed", "failed": "failed", "stopped": "stopped"}
 
 CONFIG_CHECK_SECONDS = 2.0  # how often binding_for looks whether the config file changed
+# Two bots that answer each other's @ would never stop: a topic takes this many bot messages per rolling hour.
+BOT_MESSAGES_PER_HOUR = 6
 
 
 @dataclass(frozen=True)
@@ -49,6 +51,7 @@ class Incoming:
     attachments: tuple[Attachment, ...] = ()
     reply_to: str = ""  # the message this one replies to (quotes); the agent also gets its text and files
     reply_to_root: bool = False  # reply_to is just the thread's root, as for every plain message in a thread
+    bot: bool = False  # sent by another bot that the folder's `bots` admits
 
 
 @dataclass
@@ -101,6 +104,7 @@ class BridgeCore:
         self.lock_users: dict[str, int] = {}
         self.running: dict[str, RunningTask] = {}
         self.running_lock = threading.Lock()
+        self.bot_messages: dict[str, list[float]] = {}  # topic -> monotonic times of the bot messages it took
         self.shutting_down = threading.Event()
         # Set by the CLI: (folder, group name, owner open_id) -> chat_id; creates the group and saves the config.
         self.project_creator: Callable[[Path, str, str], str] | None = None
@@ -240,6 +244,17 @@ class BridgeCore:
                 self.flags.seen(incoming.key, incoming.sender_id)
             except Exception:  # noqa: BLE001 - flags are best effort
                 LOGGER.warning("could not clear the flag of %s", incoming.key, exc_info=True)
+
+    def _bot_budget(self, key: str) -> bool:
+        """Count a bot message against its topic; False once the topic took BOT_MESSAGES_PER_HOUR this hour."""
+        now = time.monotonic()
+        with self.running_lock:
+            recent = [at for at in self.bot_messages.get(key, []) if now - at < 3600]
+            if len(recent) >= BOT_MESSAGES_PER_HOUR:
+                self.bot_messages[key] = recent
+                return False
+            self.bot_messages[key] = [*recent, now]
+            return True
 
     def _running_task(self, key: str) -> RunningTask | None:
         with self.running_lock:

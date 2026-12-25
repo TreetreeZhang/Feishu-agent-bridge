@@ -133,6 +133,14 @@ class MinimalConfigTests(ConfigCase):
         with self.assertRaisesRegex(ValueError, "writers"):
             self.load({"folders": [{"path": str(self.folder), "chat_id": "oc_a", "writers": "ou_w"}]})
 
+    def test_folder_bots(self) -> None:
+        folders = [{"path": str(self.folder), "chat_id": "oc_a", "bots": ["*", "ou_b"]}]
+        config = self.load({"folders": folders})
+        self.assertEqual(config.bindings[0].bots, frozenset({"*", "ou_b"}))
+        self.assertEqual(unknown_keys(json.loads(self.path.read_text())), [])
+        with self.assertRaisesRegex(ValueError, "bots"):
+            self.load({"folders": [{"path": str(self.folder), "chat_id": "oc_a", "bots": "*"}]})
+
 
 class ProfileTests(ConfigCase):
     def test_load_config_parses_agent_profiles(self) -> None:

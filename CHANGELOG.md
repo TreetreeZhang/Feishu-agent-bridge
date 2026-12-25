@@ -4,6 +4,10 @@
 
 ### Added
 
+- `folders[].bots`: other bots in the chat (open_ids, or `["*"]` for all) whose messages that @-mention this bot
+  are answered like a member's, writable when the folder's `writers` is `["*"]`. A bot's reply without the @ is
+  not a request, the answer does not @ the bot back, and a topic takes at most 6 bot messages per rolling hour, so
+  two bots cannot keep answering each other.
 - Members can ask the owners for more than read-only: when a member's request needs it (e.g. editing project files),
   the agent does what it can and ends its answer with a plan, which the bridge posts in the topic as a 🔐 card that
   @-mentions the owners. 允许 continues in the same session as a run of that owner, told to do only the plan; 不允许

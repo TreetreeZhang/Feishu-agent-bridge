@@ -161,6 +161,7 @@ feishu-bridge dashboard          # 以 lark-cli 用户的身份建多维表格�
 | 某个群的可写成员（`folders[].writers`） | 只在这个群里和主人一样改代码、跑命令；切换 agent、模型等主人专用指令仍不能用 |
 | 群里其他成员 | 只读：读代码、回答问题；Claude 可以改本话题的附件，不能改其他文件 |
 | 私聊机器人的人 | 只有主人会被处理（开启 `direct_messages` 时），其他人的私聊直接忽略 |
+| 群里的其他机器人（`folders[].bots`） | 默认忽略。列进 `bots` 后，它 @ 本机器人的消息按群成员处理（`writers` 为 `["*"]` 时可写）；不 @ 的回复不处理，回答里不 @ 它，同一话题每小时最多处理 6 条机器人消息，避免两个机器人互相回复停不下来 |
 
 - Claude 的只读通过工具限制实现：只保留读文件、搜索和查网页，文件访问限定在该仓库目录内，
   不加载用户的 MCP 服务和 Claude 设置文件；不依赖系统沙箱。
@@ -213,6 +214,7 @@ feishu-bridge dashboard          # 以 lark-cli 用户的身份建多维表格�
 | `owners` | `lark-cli` 登录用户 | 主人 open_id 列表（旧名 `write_senders` 仍可用） |
 | `folders[].allowed_senders` | 空（群里所有人） | 只允许这些 open_id 使用该群的机器人 |
 | `folders[].writers` | 空 | 在这个群里可以改代码、跑命令的非主人 open_id（自动算进 `allowed_senders`）；开了审批时由主人批准。写 `["*"]` 时群里能用机器人的人都可写（谁能用仍由 `allowed_senders` 决定） |
+| `folders[].bots` | 空 | 这个群里会被回答的其他机器人的 open_id；`["*"]` 表示群里所有机器人。只处理 @ 本机器人的消息，每个话题每小时最多 6 条 |
 | `folders[].profile` | 空（用 `default_profile`） | 这个群新话题使用的 agent/profile，比如让某个群默认用 Codex；已开始的话题不变，主人仍可 `/use` 切换 |
 | `folders[].approvals` / `approvals` | `false` | 主人的 Claude 任务执行操作前先审批 |
 | `folders[].member_docs` | `false` | 其他成员的（只读）Claude 任务可以读飞书文档、改自己是所有者的 docx；改主人的文档要主人 `/ok`，别人的文档一律拒绝。都以机器人身份调用，成员要先把自己的文档分享给机器人（可编辑） |
@@ -231,7 +233,7 @@ feishu-bridge dashboard          # 以 lark-cli 用户的身份建多维表格�
 | `dashboard` | 无 | 多维表格看板的位置，由 `feishu-bridge dashboard` 写入，不用手填 |
 
 服务运行时改了配置文件里的 `folders`（`feishu-bridge add` 新加的群、手动增删目录、`allowed_senders`、
-`writers`、`approvals`），几秒内自动生效，不用重启；文件写错时保留原来的绑定，日志里有警告。其他配置项改了要重启服务；
+`writers`、`bots`、`approvals`），几秒内自动生效，不用重启；文件写错时保留原来的绑定，日志里有警告。其他配置项改了要重启服务；
 原来所有目录都没开审批、现在第一次打开时，也要重启一次才会启动审批服务。
 
 自定义 profile 用来固定某个 agent 和模型组合，名字与内置 profile 相同时覆盖内置：

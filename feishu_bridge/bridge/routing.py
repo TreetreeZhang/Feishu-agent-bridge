@@ -3,6 +3,7 @@
 Group messages: the bot is mentioned (or it is a reply in a topic it works in), the chat is bound, the sender allowed.
 With `auto_bind`, an @ in a group that is not bound is taken too: it binds the group or asks the owners (groups.py).
 Private chats with the bot (chat_type "p2p"): from an owner, when `direct_messages` is set; no mention needed.
+Other bots: only in a folder whose `bots` admits them, and only when they @-mention this bot.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from feishu_bridge.attachments import parse_content
 from feishu_bridge.bridge.control import CONTROL_COMMANDS
 from feishu_bridge.bridge.core import BridgeCore, Incoming
 from feishu_bridge.commands import parse_command, strip_mention
+from feishu_bridge.config import ALL_MEMBERS
 
 LOGGER = logging.getLogger(__name__)
 
@@ -73,10 +75,11 @@ class Routing(BridgeCore):
     def _incoming(self, event: dict[str, Any]) -> Incoming | None:
         if event.get("type") not in {None, "im.message.receive_v1"}:
             return None
-        if event.get("sender_type") == "bot":
-            return None
         bot_mentions = self._bot_mentions(event)
         direct = event.get("chat_type") == "p2p"
+        from_bot = event.get("sender_type") == "bot"
+        if from_bot and (direct or not bot_mentions or event.get("sender_id") == self.config.bot_open_id):
+            return None
         # Without an @ only replies in an active topic count (needs the receive-all-group-messages scope),
         # and those arrive for every group the bot is in, so their rejections are logged at DEBUG.
         log = LOGGER.info if bot_mentions or direct else LOGGER.debug
@@ -94,7 +97,11 @@ class Routing(BridgeCore):
             else:
                 log("ignoring message from unbound chat: %s", chat_id)
             return None
-        if not sender_id or (binding.allowed_senders and sender_id not in binding.allowed_senders):
+        if from_bot:
+            if not sender_id or not (ALL_MEMBERS in binding.bots or sender_id in binding.bots):
+                log("ignoring bot %s in chat %s: not in the folder's bots", sender_id, chat_id)
+                return None
+        elif not sender_id or (binding.allowed_senders and sender_id not in binding.allowed_senders):
             log("ignoring unauthorized sender in chat %s", chat_id)
             return None
         if not bot_mentions and not direct and not self._in_active_topic(event, content):
@@ -122,6 +129,7 @@ class Routing(BridgeCore):
             attachments=attachments,
             reply_to=str(event.get("reply_to") or ""),
             reply_to_root=bool(event.get("reply_to")) and event.get("reply_to") == event.get("root_id"),
+            bot=from_bot,
         )
 
     @staticmethod

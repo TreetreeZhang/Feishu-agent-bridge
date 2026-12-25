@@ -61,8 +61,10 @@ KNOWN_KEYS = frozenset(
         "auto_bind",
     }
 )
-FOLDER_KEYS = frozenset({"path", "chat_id", "allowed_senders", "approvals", "member_docs", "profile", "writers"})
-# In folders[].writers: every member the chat admits may write.
+FOLDER_KEYS = frozenset(
+    {"path", "chat_id", "allowed_senders", "approvals", "member_docs", "profile", "writers", "bots"}
+)
+# In folders[].writers: every member the chat admits may write. In folders[].bots: every bot in the chat.
 ALL_MEMBERS = "*"
 DIRECT_KEYS = frozenset({"path"})
 DASHBOARD_KEYS = frozenset({"base_token", "topics_table", "runs_table", "url"})
@@ -83,6 +85,8 @@ class FolderBinding:
     # ALL_MEMBERS ("*") makes every admitted sender a writer.
     writers: frozenset[str] = frozenset()
     profile: str = ""  # profile of this chat's new topics; empty: BridgeConfig.default_profile
+    # Other bots (open_ids, or ALL_MEMBERS) whose messages that @-mention this bot are answered like a member's.
+    bots: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -269,6 +273,7 @@ def _parse_bindings(raw: dict) -> tuple[FolderBinding, ...]:
                 member_docs=bool(_optional_bool(item.get("member_docs"), f"{where}.member_docs")),
                 writers=writers,
                 profile=profile,
+                bots=_id_list(item.get("bots"), f"{where}.bots"),
             )
         )
     seen: set[str] = set()

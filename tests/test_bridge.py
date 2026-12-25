@@ -7,8 +7,9 @@ from pathlib import Path
 
 from feishu_bridge.approval import ApprovalRequest
 from feishu_bridge.bridge import HANDOFF_PROMPT, Bridge
+from feishu_bridge.bridge.core import BOT_MESSAGES_PER_HOUR
 from feishu_bridge.commands import extract_command, is_retry_command, strip_mention
-from feishu_bridge.config import AgentProfile, BridgeConfig, FolderBinding
+from feishu_bridge.config import ALL_MEMBERS, AgentProfile, BridgeConfig, FolderBinding
 from feishu_bridge.events import EventDispatcher
 from feishu_bridge.lark import ProgressReply, mention, split_text
 from feishu_bridge.runners.base import (
@@ -408,6 +409,50 @@ class BridgeTests(unittest.TestCase):
         # A leading mention of somebody else is part of the request.
         bridge.handle_event(message("om_other", "@张三 /status", root_id="om_root", mentions=NAMED_MENTIONS))
         self.assertIn("@张三 /status", runners["codex"].requests[-1].prompt)
+
+    def bot_event(self, message_id, content, sender_id="ou_aindy", **extra):
+        return message(message_id, content, sender_id=sender_id, sender_type="bot", **extra)
+
+    def test_other_bots_are_answered_only_where_the_folder_admits_them(self) -> None:
+        bridge, runners, lark = make_bridge(make_config(self.folder))
+        self.assertFalse(bridge.accepts(self.bot_event("om_b0", "看看这条")))  # no `bots`: ignored
+        binding = FolderBinding(self.folder, "oc_chat", frozenset({"ou_user"}), bots=frozenset({"ou_aindy"}))
+        bridge, runners, lark = make_bridge(make_config(self.folder, bindings=(binding,)))
+        self.assertFalse(bridge.accepts(self.bot_event("om_b1", "别的机器人", sender_id="ou_millo")))
+        self.assertFalse(bridge.accepts(self.bot_event("om_b2", "我自己", sender_id="ou_bot")))
+        bridge.handle_event(self.bot_event("om_b3", "帮我看第三版"))
+        self.assertIn("帮我看第三版", runners["codex"].requests[0].prompt)
+        answer = lark.replies[-1][1]
+        self.assertNotIn("<at", answer)  # an @ would invite the bot to answer back
+        # Without an @ of this bot, a bot's reply in the topic is not a request, unlike a member's.
+        self.assertFalse(bridge.accepts(self.bot_event("om_b4", "收到", root_id="om_b3", mentions=[])))
+        self.assertTrue(bridge.accepts(message("om_u1", "继续", root_id="om_b3", mentions=[])))
+        self.assertFalse(bridge.accepts(self.bot_event("om_b5", "私聊", chat_type="p2p")))
+
+    def test_writers_all_lets_admitted_bots_write(self) -> None:
+        binding = FolderBinding(
+            self.folder, "oc_chat", frozenset(), writers=frozenset({ALL_MEMBERS}), bots=frozenset({ALL_MEMBERS})
+        )
+        bridge, runners, _ = make_bridge(make_config(self.folder, bindings=(binding,), disable_agent_sandbox=True))
+        bridge.handle_event(self.bot_event("om_b1", "改一下文档"))
+        self.assertEqual(runners["codex"].requests[0].access, "write")
+
+    def test_a_topic_takes_a_few_bot_messages_an_hour(self) -> None:
+        binding = FolderBinding(self.folder, "oc_chat", frozenset(), bots=frozenset({ALL_MEMBERS}))
+        bridge, runners, lark = make_bridge(make_config(self.folder, bindings=(binding,)))
+        bridge.handle_event(self.bot_event("om_root", "第一条"))
+        for index in range(1, BOT_MESSAGES_PER_HOUR):
+            bridge.handle_event(self.bot_event(f"om_b{index}", f"第 {index + 1} 条", root_id="om_root"))
+        self.assertEqual(len(runners["codex"].requests), BOT_MESSAGES_PER_HOUR)
+        replies = len(lark.replies)
+        with self.assertLogs("feishu_bridge.bridge", "WARNING"):
+            bridge.handle_event(self.bot_event("om_over", "再来", root_id="om_root"))
+        self.assertEqual(len(runners["codex"].requests), BOT_MESSAGES_PER_HOUR)
+        self.assertEqual(len(lark.replies), replies)  # silently: an answer would keep the bots going
+        bridge.handle_event(message("om_user", "我来问", root_id="om_root"))  # members are not limited
+        self.assertEqual(len(runners["codex"].requests), BOT_MESSAGES_PER_HOUR + 1)
+        bridge.handle_event(self.bot_event("om_new", "新话题"))  # the limit is per topic
+        self.assertEqual(len(runners["codex"].requests), BOT_MESSAGES_PER_HOUR + 2)
 
     def test_bare_mention_shows_help(self) -> None:
         bridge, runners, lark = make_bridge(make_config(self.folder))
